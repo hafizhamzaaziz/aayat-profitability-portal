@@ -24,6 +24,7 @@ import {
 import { computeTiktokPnl, deriveTiktokTotals, computeTiktokPerSku } from "@/lib/reports/tiktok-pnl";
 import { AMAZON_METHODOLOGY_ID, TEMU_METHODOLOGY_ID, TIKTOK_METHODOLOGY_ID } from "@/lib/reports/methodology";
 import { computeExpenseTotals } from "@/lib/reports/expense-totals";
+import { replaceReportAds } from "@/lib/reports/replace-report-ads";
 import {
   computeExpenseOccurrencesForPeriod,
   type ExpenseLedgerRow,
@@ -1333,9 +1334,6 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
 
       // 7) If the caller supplied a fresh ads report, replace ad_meta + ad_spend.
       if (options.adOverride) {
-        // Amazon SKU-level rows.
-        await supabase.from("report_ad_meta").delete().eq("report_id", target.id);
-        await supabase.from("report_ad_spend").delete().eq("report_id", target.id);
         const matchedSkuSet = new Set(skuLines.map((l) => l.sku));
         let matchedCount = 0;
         let unmatchedCount = 0;
@@ -1370,28 +1368,25 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
             source_kind: "amazon_sku",
           });
         }
-        await supabase.from("report_ad_meta").insert({
-          report_id: target.id,
-          account_id: target.account_id,
-          source_filename: options.adOverride.sourceFilename,
-          total_spend_exvat: Number(options.adOverride.totalSpend.toFixed(2)),
-          blank_sku_spend: Number(options.adOverride.blankSkuSpend.toFixed(2)),
-          matched_sku_count: matchedCount,
-          unmatched_sku_count: unmatchedCount,
+        await replaceReportAds(supabase, {
+          reportId: target.id,
+          spendRows: adPayload,
+          meta: {
+            report_id: target.id,
+            account_id: target.account_id,
+            source_filename: options.adOverride.sourceFilename,
+            total_spend_exvat: Number(options.adOverride.totalSpend.toFixed(2)),
+            blank_sku_spend: Number(options.adOverride.blankSkuSpend.toFixed(2)),
+            matched_sku_count: matchedCount,
+            unmatched_sku_count: unmatchedCount,
+          },
         });
-        for (let i = 0; i < adPayload.length; i += CHUNK) {
-          const chunk = adPayload.slice(i, i + CHUNK);
-          const { error: insErr } = await supabase.from("report_ad_spend").insert(chunk);
-          if (insErr) throw insErr;
-        }
       }
 
       if (options.temuAdOverride) {
         // Temu Goods-level rows. Per-SKU allocation isn't persisted; it's
         // recomputed at render-time against the current sku_mappings.
         const adReport = options.temuAdOverride;
-        await supabase.from("report_ad_meta").delete().eq("report_id", target.id);
-        await supabase.from("report_ad_spend").delete().eq("report_id", target.id);
         let matchedCount = 0;
         let unmatchedCount = 0;
         const adPayload: Array<{
@@ -1430,20 +1425,19 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
             source_kind: "temu_goods",
           });
         }
-        await supabase.from("report_ad_meta").insert({
-          report_id: target.id,
-          account_id: target.account_id,
-          source_filename: adReport.sourceFilename,
-          total_spend_exvat: Number(adReport.totalSpend.toFixed(2)),
-          blank_sku_spend: Number(adReport.blankGoodsSpend.toFixed(2)),
-          matched_sku_count: matchedCount,
-          unmatched_sku_count: unmatchedCount,
+        await replaceReportAds(supabase, {
+          reportId: target.id,
+          spendRows: adPayload,
+          meta: {
+            report_id: target.id,
+            account_id: target.account_id,
+            source_filename: adReport.sourceFilename,
+            total_spend_exvat: Number(adReport.totalSpend.toFixed(2)),
+            blank_sku_spend: Number(adReport.blankGoodsSpend.toFixed(2)),
+            matched_sku_count: matchedCount,
+            unmatched_sku_count: unmatchedCount,
+          },
         });
-        for (let i = 0; i < adPayload.length; i += CHUNK) {
-          const chunk = adPayload.slice(i, i + CHUNK);
-          const { error: insErr } = await supabase.from("report_ad_spend").insert(chunk);
-          if (insErr) throw insErr;
-        }
       }
 
       if (isForeground) {

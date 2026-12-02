@@ -13,8 +13,9 @@
  */
 
 import type { createClient } from "@/lib/supabase/client";
-import { computeExpenseOccurrencesForPeriod, type ExpenseLedgerRow } from "@/lib/reports/expense-ledger";
-import { computeExpenseTotals } from "@/lib/reports/expense-totals";
+import { buildBridgedCogsLookup } from "@/lib/reports/cogs-lookup";
+import { purchaseCostFromStoredRows } from "@/lib/reports/stored-report-cogs";
+import { fetchAllRows } from "@/lib/supabase/fetch-all";
 
 type SupabaseClient = ReturnType<typeof createClient>;
 
@@ -32,26 +33,6 @@ export type ApplyCogsInput = {
   effectiveFrom: string;
 };
 
-type ReportRow = {
-  id: string;
-  period_start: string;
-  period_end: string;
-  platform: "amazon" | "temu" | "tiktok";
-  output_vat: number;
-  input_vat: number;
-  net_profit: number;
-  total_cogs: number;
-  breakdown: Record<string, unknown> | null;
-};
-
-type ReportTxRow = {
-  platform: "amazon" | "temu" | "tiktok";
-  transaction_date: string | null;
-  sku: string | null;
-  quantity: number | null;
-  raw_row: Record<string, unknown> | null;
-};
-
 export function normalizeProductName(input: unknown) {
   return String(input ?? "")
     .replace(/\u00a0/g, " ")
@@ -64,56 +45,6 @@ export function normalizeSku(input: unknown) {
     .replace(/\u00a0/g, " ")
     .trim()
     .toUpperCase();
-}
-
-function round2(value: number) {
-  return Number((value || 0).toFixed(2));
-}
-
-function normalizeKey(input: string) {
-  return input.trim().toLowerCase().replace(/\s+/g, " ");
-}
-
-function findRawValue(rawRow: Record<string, unknown>, terms: string[]) {
-  const keys = Object.keys(rawRow || {});
-  for (const term of terms) {
-    const key = keys.find((k) => normalizeKey(k) === term);
-    if (key) return rawRow[key];
-  }
-  for (const term of terms) {
-    const key = keys.find((k) => normalizeKey(k).includes(term));
-    if (key) return rawRow[key];
-  }
-  return undefined;
-}
-
-function isUnitsSaleTx(platform: "amazon" | "temu" | "tiktok", rawRow: Record<string, unknown> | null) {
-  if (!rawRow) return true;
-  if (platform === "tiktok") {
-    const status = String(findRawValue(rawRow, ["order status"]) ?? "")
-      .trim()
-      .toLowerCase();
-    return status !== "canceled" && status !== "cancelled";
-  }
-  const txType = String(findRawValue(rawRow, ["transaction type", "type"]) ?? "")
-    .trim()
-    .toLowerCase();
-  if (!txType) return true;
-  if (platform === "amazon") {
-    return txType.includes("order") && !txType.includes("refund") && !txType.includes("adjustment") && !txType.includes("transfer");
-  }
-  return txType.includes("order payment") || txType === "order";
-}
-
-function resolveCogsVersion(lookup: Map<string, CogsVersion[]>, sku: string, txDateIso: string) {
-  const versions = lookup.get(sku);
-  if (!versions || versions.length === 0) return null;
-  let selected: CogsVersion | null = null;
-  for (const version of versions) {
-    if (version.effectiveFrom <= txDateIso) selected = version;
-    else break;
-  }
-  return selected || versions[0] || null;
 }
 
 async function removeCatalogIfUnused(supabase: SupabaseClient, catalogId: string) {
@@ -236,8 +167,9 @@ export async function upsertProductAndMapping(
 
 /**
  * Recalculate every saved report whose period overlaps (period_end >=
- * effectiveFrom) using the latest `cogs_history`. Returns the number of
- * reports updated.
+ * effectiveFrom). COGS uses the same net-unit engines as Recompute, and the
+ * write only patches the COGS terms on the current row. Returns the number
+ * of reports updated.
  */
 export async function recalculateReportsFromEffectiveDate(
   supabase: SupabaseClient,
@@ -251,153 +183,48 @@ export async function recalculateReportsFromEffectiveDate(
     .single();
   if (accountError) throw accountError;
   const vatRatePct = Number(accountRow?.vat_rate || 0);
-
-  const { data: cogsHistory, error: cogsHistoryError } = await supabase
-    .from("cogs_history")
-    .select("sku, unit_cost, includes_vat, effective_from")
-    .eq("account_id", accountId)
-    .order("effective_from", { ascending: true });
-  if (cogsHistoryError) throw cogsHistoryError;
-  const lookup = new Map<string, CogsVersion[]>();
-  (cogsHistory || []).forEach((row) => {
-    const sku = normalizeSku(row.sku);
-    if (!sku) return;
-    const list = lookup.get(sku) || [];
-    list.push({
-      unitCost: Number(row.unit_cost || 0),
-      includesVat: Boolean(row.includes_vat),
-      effectiveFrom: String(row.effective_from || effectiveFrom),
-    });
-    lookup.set(sku, list);
-  });
-  lookup.forEach((rows, sku) => {
-    lookup.set(
-      sku,
-      rows.sort((a, b) => (a.effectiveFrom < b.effectiveFrom ? -1 : 1))
-    );
-  });
+  const cogsLookup = await buildBridgedCogsLookup(supabase, accountId);
 
   const { data: reports, error: reportsError } = await supabase
     .from("reports")
-    .select("id, period_start, platform, output_vat, input_vat, net_profit, total_cogs, breakdown")
+    .select("id, period_start, platform, cogs_vat_reclaim_pct")
     .eq("account_id", accountId)
     .gte("period_end", effectiveFrom);
   if (reportsError) throw reportsError;
 
   let updatedCount = 0;
-  for (const rawReport of (reports || []) as unknown as ReportRow[]) {
-    const report = rawReport;
-    const { data: txRows, error: txError } = await supabase
-      .from("report_transactions")
-      .select("platform, transaction_date, sku, quantity, raw_row")
-      .eq("report_id", report.id);
-    if (txError) throw txError;
-
-    const { data: expenseLedgerRows, error: expenseError } = await supabase
-      .from("expense_ledger")
-      .select("id, account_id, description, expense_date, amount, includes_vat, marketplace, expense_type, recurring_end_date")
-      .eq("account_id", accountId)
-      .lte("expense_date", String(report.period_end || report.period_start))
-      .or(`recurring_end_date.is.null,recurring_end_date.gte.${String(report.period_start)}`);
-    if (expenseError) throw expenseError;
-    const expenseRows = computeExpenseOccurrencesForPeriod({
-      rows: (expenseLedgerRows || []) as ExpenseLedgerRow[],
-      platform: String(report.platform || "amazon"),
-      periodStart: String(report.period_start),
-      periodEnd: String(report.period_end || report.period_start),
-    });
-
-    let purchaseCost = 0;
-    let purchaseVat = 0;
-    const cogsSnapshotMap = new Map<string, { sku: string; quantity: number; unit_cost: number; includes_vat: boolean; effective_from: string }>();
-
-    ((txRows || []) as unknown as ReportTxRow[]).forEach((tx) => {
-      const platform = tx.platform === "temu" ? "temu" : tx.platform === "tiktok" ? "tiktok" : "amazon";
-      if (!isUnitsSaleTx(platform, tx.raw_row || null)) return;
-      const sku = normalizeSku(tx.sku || "");
-      const qty = Math.abs(Number(tx.quantity || 0));
-      if (!sku || !qty) return;
-      const txDate = String(tx.transaction_date || report.period_start || effectiveFrom).slice(0, 10);
-      const cogs = resolveCogsVersion(lookup, sku, txDate);
-      if (!cogs) return;
-
-      const vatRate = vatRatePct > 0 ? vatRatePct / 100 : 0;
-      if (cogs.includesVat && vatRate > 0) {
-        const unitNet = cogs.unitCost / (1 + vatRate);
-        const unitVat = cogs.unitCost - unitNet;
-        purchaseCost += unitNet * qty;
-        purchaseVat += unitVat * qty;
-      } else {
-        purchaseCost += cogs.unitCost * qty;
-      }
-
-      const snapshotKey = `${sku}|${cogs.unitCost}|${cogs.includesVat ? "1" : "0"}|${cogs.effectiveFrom}`;
-      const current = cogsSnapshotMap.get(snapshotKey) || {
-        sku,
-        quantity: 0,
-        unit_cost: cogs.unitCost,
-        includes_vat: cogs.includesVat,
-        effective_from: cogs.effectiveFrom,
-      };
-      current.quantity += qty;
-      cogsSnapshotMap.set(snapshotKey, current);
-    });
-
-    const breakdown = (report.breakdown || {}) as Record<string, unknown>;
-    const pnl = (breakdown.pnl || {}) as Record<string, number>;
-    const vat = (breakdown.vat || {}) as Record<string, number>;
-    const expenseTotals = computeExpenseTotals(
-      ((expenseRows || []) as Array<{ amount: number; includes_vat: boolean }>).map((e) => ({
-        amount: Number(e.amount || 0),
-        includes_vat: Boolean(e.includes_vat),
-      })),
-      vatRatePct
+  for (const report of reports || []) {
+    const platform = report.platform === "temu" ? "temu" : report.platform === "tiktok" ? "tiktok" : "amazon";
+    const { data: txRows, error: txError } = await fetchAllRows<{ raw_row: Record<string, unknown> | null }>((from, to) =>
+      supabase
+        .from("report_transactions")
+        .select("raw_row")
+        .eq("report_id", report.id)
+        .order("id", { ascending: true })
+        .range(from, to)
     );
-    const settlementNet = Number(pnl.settlementNet || report.net_profit + report.total_cogs + expenseTotals.net);
-    const inputVatFees = Number(vat.inputVatFees || 0);
-    const inputVatPurchases = vatRatePct > 0 ? round2(purchaseVat + expenseTotals.vat) : 0;
-    const inputVat = vatRatePct > 0 ? round2(inputVatFees + inputVatPurchases) : 0;
-    const outputVat = vatRatePct > 0 ? Number(report.output_vat || 0) : 0;
-    const finalVat = vatRatePct > 0 ? round2(outputVat - inputVat) : 0;
-    const nextPurchaseCost = round2(purchaseCost);
-    const nextNetProfit = round2(settlementNet - nextPurchaseCost - expenseTotals.net);
+    if (txError) throw txError;
+    const rawRows = (txRows || [])
+      .map((row) => row.raw_row)
+      .filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === "object");
+    const priced = purchaseCostFromStoredRows({
+      platform,
+      rawRows,
+      cogsLookup,
+      vatRatePct,
+      periodStartIso: String(report.period_start),
+      cogsVatReclaimPct: Number(report.cogs_vat_reclaim_pct ?? 100),
+    });
+    // No recognisable transactions: leave the saved totals alone.
+    if (!priced) continue;
 
-    const nextBreakdown = {
-      ...breakdown,
-      pnl: {
-        ...(breakdown.pnl as object),
-        settlementNet: round2(settlementNet),
-        purchaseCost: nextPurchaseCost,
-        netProfit: nextNetProfit,
-      },
-      vat: vatRatePct > 0
-        ? {
-            ...(breakdown.vat as object),
-            outputVat: round2(outputVat),
-            inputVatFees: round2(inputVatFees),
-            inputVatPurchases,
-            finalVat,
-          }
-        : {
-            outputVat: 0,
-            inputVatFees: 0,
-            inputVatPurchases: 0,
-            finalVat: 0,
-          },
-    };
-
-    const { error: updateError } = await supabase
-      .from("reports")
-      .update({
-        total_cogs: nextPurchaseCost,
-        input_vat: inputVat,
-        output_vat: round2(outputVat),
-        net_profit: nextNetProfit,
-        cogs_snapshot: Array.from(cogsSnapshotMap.values()),
-        breakdown: nextBreakdown,
-      })
-      .eq("id", report.id);
-    if (updateError) throw updateError;
+    const { error: patchError } = await supabase.rpc("apply_report_cogs_recalc", {
+      p_report_id: report.id,
+      p_total_cogs: priced.purchaseCost,
+      p_cogs_snapshot: priced.snapshot,
+      p_sku_cogs: priced.skuCogs,
+    });
+    if (patchError) throw patchError;
     updatedCount += 1;
   }
   return updatedCount;
