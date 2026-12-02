@@ -19,6 +19,7 @@ import { loadTemuAdReport, allocateTemuAds, type TemuAdReport } from "@/lib/repo
 import { buildBridgedCogsLookup } from "@/lib/reports/cogs-lookup";
 import { AMAZON_METHODOLOGY_ID, TEMU_METHODOLOGY_ID, TIKTOK_METHODOLOGY_ID } from "@/lib/reports/methodology";
 import { computeExpenseTotals } from "@/lib/reports/expense-totals";
+import { replaceReportAds } from "@/lib/reports/replace-report-ads";
 import {
   computeExpenseOccurrencesForPeriod,
   type ExpenseLedgerRow,
@@ -1510,6 +1511,115 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
 
       const reportId = reportRow.id as string;
 
+      // Persist ads before rewriting the transaction file. An overwrite deletes
+      // and reinserts every transaction row, which is the slow part of the
+      // save; doing ads first means an interrupted save cannot drop the ads
+      // record after the new totals are already stored.
+      if (platform === "amazon" && adReport) {
+        const matchedSkuSet = new Set(preview.skuLines?.map((l) => l.sku) ?? []);
+        let matchedCount = 0;
+        let unmatchedCount = 0;
+        const adRows: Array<{
+          report_id: string;
+          account_id: string;
+          sku: string | null;
+          spend_exvat: number;
+          matched: boolean;
+          source_kind: string;
+        }> = [];
+        for (const [sku, spend] of Object.entries(adReport.spendBySku)) {
+          const matched = matchedSkuSet.has(sku);
+          if (matched) matchedCount += 1;
+          else unmatchedCount += 1;
+          adRows.push({
+            report_id: reportId,
+            account_id: account.id,
+            sku,
+            spend_exvat: Number(spend.toFixed(2)),
+            matched,
+            source_kind: "amazon_sku",
+          });
+        }
+        if (adReport.blankSkuSpend > 0) {
+          adRows.push({
+            report_id: reportId,
+            account_id: account.id,
+            sku: null,
+            spend_exvat: Number(adReport.blankSkuSpend.toFixed(2)),
+            matched: false,
+            source_kind: "amazon_sku",
+          });
+        }
+        await replaceReportAds(supabase, {
+          reportId,
+          spendRows: adRows,
+          meta: {
+            report_id: reportId,
+            account_id: account.id,
+            source_filename: adReport.sourceFilename,
+            total_spend_exvat: Number(adReport.totalSpend.toFixed(2)),
+            blank_sku_spend: Number(adReport.blankSkuSpend.toFixed(2)),
+            matched_sku_count: matchedCount,
+            unmatched_sku_count: unmatchedCount,
+          },
+        });
+      }
+
+      if (platform === "temu" && temuAdReport) {
+        const adRows: Array<{
+          report_id: string;
+          account_id: string;
+          sku: string | null;
+          temu_goods_id: string | null;
+          goods_name: string | null;
+          spend_exvat: number;
+          matched: boolean;
+          source_kind: string;
+        }> = [];
+        let matchedCount = 0;
+        let unmatchedCount = 0;
+        const adsOverrideSummary = preview.breakdown?.adsOverride;
+        for (const [goodsId, spend] of Object.entries(temuAdReport.spendByGoodsId)) {
+          matchedCount += 1;
+          adRows.push({
+            report_id: reportId,
+            account_id: account.id,
+            sku: null,
+            temu_goods_id: goodsId,
+            goods_name: temuAdReport.goodsNameByGoodsId[goodsId] || null,
+            spend_exvat: Number(spend.toFixed(2)),
+            matched: true,
+            source_kind: "temu_goods",
+          });
+        }
+        if (temuAdReport.blankGoodsSpend > 0) {
+          unmatchedCount += 1;
+          adRows.push({
+            report_id: reportId,
+            account_id: account.id,
+            sku: null,
+            temu_goods_id: null,
+            goods_name: null,
+            spend_exvat: Number(temuAdReport.blankGoodsSpend.toFixed(2)),
+            matched: false,
+            source_kind: "temu_goods",
+          });
+        }
+        await replaceReportAds(supabase, {
+          reportId,
+          spendRows: adRows,
+          meta: {
+            report_id: reportId,
+            account_id: account.id,
+            source_filename: temuAdReport.sourceFilename,
+            total_spend_exvat: Number(temuAdReport.totalSpend.toFixed(2)),
+            blank_sku_spend: Number((adsOverrideSummary?.blankSkuSpend ?? temuAdReport.blankGoodsSpend).toFixed(2)),
+            matched_sku_count: matchedCount,
+            unmatched_sku_count: unmatchedCount,
+          },
+        });
+      }
+
       // Persist parsed row-level transactions for future inventory forecasting.
       const normalizedTransactions = normalizeReportTransactions({
         rows,
@@ -1573,138 +1683,6 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
           const chunk = skuRows.slice(i, i + CHUNK_SIZE);
           const { error: skuInsertError } = await supabase.from("report_sku_breakdowns").insert(chunk);
           if (skuInsertError) throw skuInsertError;
-        }
-      }
-
-      // Persist ads-report metadata + per-SKU spend rows when an ads report
-      // was uploaded for this run.
-      if (platform === "amazon" && adReport) {
-        await supabase.from("report_ad_meta").delete().eq("report_id", reportId);
-        await supabase.from("report_ad_spend").delete().eq("report_id", reportId);
-
-        const matchedSkuSet = new Set(preview.skuLines?.map((l) => l.sku) ?? []);
-        let matchedCount = 0;
-        let unmatchedCount = 0;
-        const adRows: Array<{
-          report_id: string;
-          account_id: string;
-          sku: string | null;
-          spend_exvat: number;
-          matched: boolean;
-          source_kind: string;
-        }> = [];
-        for (const [sku, spend] of Object.entries(adReport.spendBySku)) {
-          const matched = matchedSkuSet.has(sku);
-          if (matched) matchedCount += 1;
-          else unmatchedCount += 1;
-          adRows.push({
-            report_id: reportId,
-            account_id: account.id,
-            sku,
-            spend_exvat: Number(spend.toFixed(2)),
-            matched,
-            source_kind: "amazon_sku",
-          });
-        }
-        if (adReport.blankSkuSpend > 0) {
-          adRows.push({
-            report_id: reportId,
-            account_id: account.id,
-            sku: null,
-            spend_exvat: Number(adReport.blankSkuSpend.toFixed(2)),
-            matched: false,
-            source_kind: "amazon_sku",
-          });
-        }
-
-        const { error: adMetaError } = await supabase.from("report_ad_meta").insert({
-          report_id: reportId,
-          account_id: account.id,
-          source_filename: adReport.sourceFilename,
-          total_spend_exvat: Number(adReport.totalSpend.toFixed(2)),
-          blank_sku_spend: Number(adReport.blankSkuSpend.toFixed(2)),
-          matched_sku_count: matchedCount,
-          unmatched_sku_count: unmatchedCount,
-        });
-        if (adMetaError) throw adMetaError;
-
-        for (let i = 0; i < adRows.length; i += CHUNK_SIZE) {
-          const chunk = adRows.slice(i, i + CHUNK_SIZE);
-          const { error: adInsertError } = await supabase.from("report_ad_spend").insert(chunk);
-          if (adInsertError) throw adInsertError;
-        }
-      }
-
-      // Temu ads: persist Goods-level rows (the natural granularity of the
-      // upload). Per-SKU allocation is recomputed at render time from these
-      // rows + the current sku_mappings, so a later mapping change is
-      // automatically reflected on recompute.
-      if (platform === "temu" && temuAdReport) {
-        await supabase.from("report_ad_meta").delete().eq("report_id", reportId);
-        await supabase.from("report_ad_spend").delete().eq("report_id", reportId);
-
-        const adRows: Array<{
-          report_id: string;
-          account_id: string;
-          sku: string | null;
-          temu_goods_id: string | null;
-          goods_name: string | null;
-          spend_exvat: number;
-          matched: boolean;
-          source_kind: string;
-        }> = [];
-        let matchedCount = 0;
-        let unmatchedCount = 0;
-        const adsOverrideSummary = preview.breakdown?.adsOverride;
-        for (const [goodsId, spend] of Object.entries(temuAdReport.spendByGoodsId)) {
-          // "matched" here means at least one SKU was tied to this Goods on
-          // the upload (we infer from the override summary's blank-SKU/total
-          // ratio when needed). Conservatively flag as matched when goodsId
-          // is present.
-          const matched = true;
-          if (matched) matchedCount += 1;
-          else unmatchedCount += 1;
-          adRows.push({
-            report_id: reportId,
-            account_id: account.id,
-            sku: null,
-            temu_goods_id: goodsId,
-            goods_name: temuAdReport.goodsNameByGoodsId[goodsId] || null,
-            spend_exvat: Number(spend.toFixed(2)),
-            matched,
-            source_kind: "temu_goods",
-          });
-        }
-        if (temuAdReport.blankGoodsSpend > 0) {
-          unmatchedCount += 1;
-          adRows.push({
-            report_id: reportId,
-            account_id: account.id,
-            sku: null,
-            temu_goods_id: null,
-            goods_name: null,
-            spend_exvat: Number(temuAdReport.blankGoodsSpend.toFixed(2)),
-            matched: false,
-            source_kind: "temu_goods",
-          });
-        }
-
-        const { error: adMetaError } = await supabase.from("report_ad_meta").insert({
-          report_id: reportId,
-          account_id: account.id,
-          source_filename: temuAdReport.sourceFilename,
-          total_spend_exvat: Number(temuAdReport.totalSpend.toFixed(2)),
-          // Reuse `blank_sku_spend` semantically for "spend with no Goods ID".
-          blank_sku_spend: Number((adsOverrideSummary?.blankSkuSpend ?? temuAdReport.blankGoodsSpend).toFixed(2)),
-          matched_sku_count: matchedCount,
-          unmatched_sku_count: unmatchedCount,
-        });
-        if (adMetaError) throw adMetaError;
-
-        for (let i = 0; i < adRows.length; i += CHUNK_SIZE) {
-          const chunk = adRows.slice(i, i + CHUNK_SIZE);
-          const { error: adInsertError } = await supabase.from("report_ad_spend").insert(chunk);
-          if (adInsertError) throw adInsertError;
         }
       }
 
