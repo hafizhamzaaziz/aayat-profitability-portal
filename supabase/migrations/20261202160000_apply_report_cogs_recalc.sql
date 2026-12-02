@@ -12,9 +12,14 @@
 --
 -- That is the same formula as `nextReportProfit` in
 -- lib/reports/stored-report-cogs.ts. Ads, fees, summary lines and warnings
--- stay as they are. Per-SKU COGS is adjusted by the same delta so the table
--- matches the header. Safe to re-run: a new total equal to the stored total
--- leaves profit unchanged.
+-- stay as they are.
+--
+-- Per-SKU `cogs` is signed (negative = a cost), unlike reports.total_cogs.
+-- Profit subtracts the increase in positive cost, matching `nextSkuNetProfit`:
+--   net_profit - ((-new_signed) - (-old_signed))
+-- Subtracting the signed delta instead would raise a SKU's profit when its
+-- cost rises and pull the table away from the header. Safe to re-run: a new
+-- total equal to the stored total leaves profit unchanged.
 
 create or replace function public.apply_report_cogs_recalc(
   p_report_id uuid,
@@ -94,7 +99,12 @@ begin
     loop
       update public.report_sku_breakdowns
       set
-        net_profit = round(net_profit + (round((v_item->>'cogs')::numeric, 2) - cogs), 2),
+        net_profit = round(
+          net_profit - (
+            (-round((v_item->>'cogs')::numeric, 2)) - (-cogs)
+          ),
+          2
+        ),
         cogs = round((v_item->>'cogs')::numeric, 2)
       where report_id = p_report_id
         and upper(sku) = upper(v_item->>'sku');

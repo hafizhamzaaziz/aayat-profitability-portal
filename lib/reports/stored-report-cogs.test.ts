@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { CogsLookup } from "./types";
-import { purchaseCostFromStoredRows, nextReportProfit } from "./stored-report-cogs";
+import { purchaseCostFromStoredRows, nextReportProfit, nextSkuNetProfit } from "./stored-report-cogs";
 
 function lookup(unitCost: number, includesVat = false): CogsLookup {
   return new Map([["sku-a", [{ unitCost, includesVat, effectiveFrom: "2026-01-01" }]]]);
@@ -70,4 +70,32 @@ test("COGS recalc keeps an already-correct report still and repairs the divergen
   assert.equal(repaired.netProfit, -169.87);
   assert.equal(repaired.marketplaceNetProfitSum, -39.87);
   assert.equal(repaired.externalExpensesNet, 130);
+});
+
+test("per-SKU profit falls when COGS rises and the header stays level with the SKU table", () => {
+  // Stored SKU cogs is signed (negative = a cost). A higher unit cost makes
+  // that number smaller. Header total_cogs is the positive purchase cost.
+  const skuA = { cogs: -10, netProfit: 40 };
+  const skuB = { cogs: -5, netProfit: 10 };
+  const externalExpensesNet = 15;
+  const header = { totalCogs: 15, netProfit: 35, externalExpensesNet };
+
+  const nextACogs = -25;
+  const nextAProfit = nextSkuNetProfit(skuA.netProfit, skuA.cogs, nextACogs);
+  const nextBProfit = nextSkuNetProfit(skuB.netProfit, skuB.cogs, skuB.cogs);
+  const nextHeader = nextReportProfit(header, 30);
+
+  assert.ok(Math.abs(nextACogs) > Math.abs(skuA.cogs));
+  assert.ok(nextAProfit < skuA.netProfit);
+  assert.equal(nextAProfit, 25);
+  assert.equal(nextBProfit, 10);
+  assert.equal(nextHeader.totalCogs, 30);
+  assert.equal(nextHeader.netProfit, 20);
+  assert.equal(nextHeader.marketplaceNetProfitSum, nextAProfit + nextBProfit);
+
+  // Subtracting the signed delta would raise this SKU's profit and leave the
+  // table £30 away from the header rollup.
+  const wrongSign = Math.round((skuA.netProfit - (nextACogs - skuA.cogs)) * 100) / 100;
+  assert.equal(wrongSign, 55);
+  assert.notEqual(wrongSign + nextBProfit, nextHeader.marketplaceNetProfitSum);
 });

@@ -1711,7 +1711,12 @@ begin
     loop
       update public.report_sku_breakdowns
       set
-        net_profit = round(net_profit + (round((v_item->>'cogs')::numeric, 2) - cogs), 2),
+        net_profit = round(
+          net_profit - (
+            (-round((v_item->>'cogs')::numeric, 2)) - (-cogs)
+          ),
+          2
+        ),
         cogs = round((v_item->>'cogs')::numeric, 2)
       where report_id = p_report_id
         and upper(sku) = upper(v_item->>'sku');

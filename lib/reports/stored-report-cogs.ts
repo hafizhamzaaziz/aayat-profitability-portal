@@ -60,6 +60,28 @@ export function nextReportProfit(
   };
 }
 
+/**
+ * New per-SKU net profit after a COGS edit.
+ *
+ * `report_sku_breakdowns.cogs` is signed, the same number as `SkuLine.cogs`:
+ * negative is a cost. A higher cost makes that number smaller. Profit has to
+ * subtract the increase in positive cost, which is what the report header does
+ * with `total_cogs`:
+ *
+ *   net' = net - ((-newCogs) - (-oldCogs))
+ *
+ * That equals `net + (newCogs - oldCogs)`. Subtracting the signed delta
+ * (`net - (newCogs - oldCogs)`) raises profit when the cost rises and pulls
+ * the SKU table away from the header. `apply_report_cogs_recalc` uses this
+ * same expression.
+ */
+export function nextSkuNetProfit(oldNetProfit: number, oldCogs: number, newCogs: number) {
+  const nextCogs = round2(newCogs);
+  const previousCogs = round2(oldCogs);
+  const positiveCostDelta = (-nextCogs) - (-previousCogs);
+  return round2(oldNetProfit - positiveCostDelta);
+}
+
 function rawRowsToAoa(rawRows: Record<string, unknown>[]): unknown[][] {
   const keys = Object.keys(rawRows[0] || {});
   return [keys, ...rawRows.map((row) => keys.map((key) => row[key]))];
