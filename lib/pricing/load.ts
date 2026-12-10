@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { isAmazonGeneratedReturnSku } from "@/lib/amazon/ignored-skus";
+import { temuBasePrice } from "@/lib/pricing/calc";
 import { fetchAllRows } from "@/lib/supabase/fetch-all";
 
 export type PricingChannel = "fba" | "fbm" | "both";
@@ -12,6 +13,7 @@ export type PricingInputs = {
   ppcPct: number | null;
   dealPct: number | null;
   channelMode: "fba" | "fbm" | null;
+  temuBasePrice: number | null;
   temuPlatformPrice: number | null;
   temuShipping: number | null;
   temuShipCost: number | null;
@@ -57,6 +59,7 @@ const EMPTY_INPUTS: PricingInputs = {
   ppcPct: null,
   dealPct: null,
   channelMode: null,
+  temuBasePrice: null,
   temuPlatformPrice: null,
   temuShipping: null,
   temuShipCost: null,
@@ -100,6 +103,7 @@ type InputRow = {
   ppc_pct: number | null;
   deal_pct: number | null;
   channel_mode: string | null;
+  temu_base_price: number | null;
   temu_platform_price: number | null;
   temu_shipping: number | null;
   temu_ship_cost: number | null;
@@ -118,6 +122,7 @@ function toInputs(row: InputRow | undefined): PricingInputs {
     ppcPct: numOrNull(row.ppc_pct),
     dealPct: numOrNull(row.deal_pct),
     channelMode: mode,
+    temuBasePrice: numOrNull(row.temu_base_price) ?? (numOrNull(row.temu_platform_price) == null ? null : temuBasePrice(numOrNull(row.temu_platform_price) as number)),
     temuPlatformPrice: numOrNull(row.temu_platform_price),
     temuShipping: numOrNull(row.temu_shipping),
     temuShipCost: numOrNull(row.temu_ship_cost),
@@ -165,7 +170,7 @@ export async function loadPricingWorkspace(db: SupabaseClient, accountId: string
       db
         .from("pricing_manual_inputs")
         .select(
-          "id, sku_mapping_id, product_name, manual_sku, sheet, landing_cost, selling_price, fba_fee, storage_ship, misc_cost, ppc_pct, deal_pct, channel_mode, temu_platform_price, temu_shipping, temu_ship_cost, temu_fulfilment, temu_deal_pct"
+          "id, sku_mapping_id, product_name, manual_sku, sheet, landing_cost, selling_price, fba_fee, storage_ship, misc_cost, ppc_pct, deal_pct, channel_mode, temu_base_price, temu_platform_price, temu_shipping, temu_ship_cost, temu_fulfilment, temu_deal_pct"
         )
         .eq("account_id", accountId)
         .order("sku_mapping_id", { ascending: true })

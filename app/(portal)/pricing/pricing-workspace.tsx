@@ -35,7 +35,7 @@ const td = "whitespace-nowrap border-t border-slate-100 px-2 py-1.5 text-xs tabu
 
 type Tab = "amazon" | "temu";
 type AmazonDraft = { selling: string; fbaFee: string; storage: string; ppc: string; misc: string; deal: string; landing: string; mode: AmazonChannel };
-type TemuDraft = { platform: string; shipping: string; shipCost: string; fulfilment: string; deal: string; landing: string };
+type TemuDraft = { base: string; shipping: string; shipCost: string; fulfilment: string; deal: string; landing: string };
 function amazonDraft(row: PricingAmazonRow): AmazonDraft {
   return {
     selling: row.inputs.sellingPrice == null && row.listingPrice == null ? "" : String(row.inputs.sellingPrice ?? row.listingPrice ?? ""),
@@ -50,7 +50,7 @@ function amazonDraft(row: PricingAmazonRow): AmazonDraft {
 }
 function temuDraft(row: PricingTemuRow): TemuDraft {
   return {
-    platform: row.inputs.temuPlatformPrice == null ? "" : String(row.inputs.temuPlatformPrice),
+    base: row.inputs.temuBasePrice == null ? "" : String(row.inputs.temuBasePrice),
     shipping: row.inputs.temuShipping == null ? DEFAULT_TEMU_SHIP : String(row.inputs.temuShipping),
     shipCost: row.inputs.temuShipCost == null ? "" : String(row.inputs.temuShipCost),
     fulfilment: row.inputs.temuFulfilment == null ? DEFAULT_FULFILMENT : String(row.inputs.temuFulfilment),
@@ -72,7 +72,7 @@ function amazonCalc(row: PricingAmazonRow, draft: AmazonDraft, channel: AmazonCh
 }
 function temuCalc(row: PricingTemuRow, draft: TemuDraft): TemuCalc {
   return calcTemu({
-    platformPrice: parseNum(draft.platform) ?? 0,
+    basePrice: parseNum(draft.base) ?? 0,
     customerShipping: parseNum(draft.shipping) ?? 1.67,
     shipCost: parseNum(draft.shipCost) ?? 0,
     fulfilment: parseNum(draft.fulfilment) ?? 0.5,
@@ -125,7 +125,7 @@ export default function PricingWorkspace({
         <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search product or SKU" className="ml-auto w-64 rounded-lg border border-slate-300 px-3 py-1.5 text-sm" />
       </div>
       {tab === "amazon" ? <p className="text-xs text-slate-500"><span className="mr-2 rounded bg-amber-200 px-1.5 py-0.5 font-semibold text-amber-950">FBA</span><span className="mr-2 rounded bg-sky-200 px-1.5 py-0.5 font-semibold text-sky-950">FBM</span>Margin, ROI and net are green when positive and red when negative. FBA fee stays manual while the Amazon app is under review.</p> : null}
-      {tab === "temu" ? <p className="text-xs text-slate-500">Customer shipping defaults to £1.67 and fulfilment to £0.50. Margin, ROI, net and ROAS are green when positive and red when negative.</p> : null}
+      {tab === "temu" ? <p className="text-xs text-slate-500">Enter the base price. Platform price is (base × 1.2 + £2) / 0.85. Customer shipping defaults to £1.67 and fulfilment to £0.50.</p> : null}
       {notice ? <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{notice}</p> : null}
       {canEdit ? (
         <AddRow
@@ -208,7 +208,7 @@ function AddRow({ sheet, pending, onAdd }: { sheet: PricingSheet; pending: boole
   const [misc, setMisc] = useState("");
   const [deal, setDeal] = useState("");
   const [landing, setLanding] = useState("");
-  const [platform, setPlatform] = useState("");
+  const [base, setBase] = useState("");
   const [custShip, setCustShip] = useState(DEFAULT_TEMU_SHIP);
   const [shipCost, setShipCost] = useState("");
   const [fulfilment, setFulfilment] = useState(DEFAULT_FULFILMENT);
@@ -230,7 +230,7 @@ function AddRow({ sheet, pending, onAdd }: { sheet: PricingSheet; pending: boole
           ppcPct: parseNum(ppc),
           miscCost: parseNum(misc),
           dealPct: parseNum(deal),
-          temuPlatformPrice: parseNum(platform),
+          temuBasePrice: parseNum(base),
           temuShipping: parseNum(custShip),
           temuShipCost: parseNum(shipCost),
           temuFulfilment: parseNum(fulfilment),
@@ -244,14 +244,14 @@ function AddRow({ sheet, pending, onAdd }: { sheet: PricingSheet; pending: boole
         setMisc("");
         setDeal("");
         setLanding("");
-        setPlatform("");
+        setBase("");
         setShipCost("");
       }}
     >
       <label className="text-xs text-slate-500">Name<input value={name} onChange={(e) => setName(e.target.value)} className="mt-1 block w-44 rounded border border-slate-300 px-2 py-1 text-sm text-slate-900" /></label>
       <label className="text-xs text-slate-500">SKU<input value={sku} onChange={(e) => setSku(e.target.value)} className="mt-1 block w-28 rounded border border-slate-300 px-2 py-1 text-sm text-slate-900" /></label>
       {amazon ? <label className="text-xs text-slate-500">Channel<select value={channel} onChange={(e) => setChannel(e.target.value as "fba" | "fbm")} className="mt-1 block rounded border border-slate-300 px-2 py-1 text-sm"><option value="fba">FBA</option><option value="fbm">FBM</option></select></label> : null}
-      {amazon ? <label className="text-xs text-slate-500">Selling<input value={selling} onChange={(e) => setSelling(e.target.value)} inputMode="decimal" className={field} /></label> : <label className="text-xs text-slate-500">Platform<input value={platform} onChange={(e) => setPlatform(e.target.value)} inputMode="decimal" className={field} /></label>}
+      {amazon ? <label className="text-xs text-slate-500">Selling<input value={selling} onChange={(e) => setSelling(e.target.value)} inputMode="decimal" className={field} /></label> : <label className="text-xs text-slate-500">Base<input value={base} onChange={(e) => setBase(e.target.value)} inputMode="decimal" className={field} /></label>}
       {amazon && channel === "fba" ? <label className="text-xs text-slate-500">FBA fee<input value={fbaFee} onChange={(e) => setFbaFee(e.target.value)} inputMode="decimal" className={field} /></label> : null}
       {amazon ? <label className="text-xs text-slate-500">Store+ship<input value={storage} onChange={(e) => setStorage(e.target.value)} inputMode="decimal" className={field} /></label> : <label className="text-xs text-slate-500">Cust. ship<input value={custShip} onChange={(e) => setCustShip(e.target.value)} inputMode="decimal" className={field} /></label>}
       {amazon ? <label className="text-xs text-slate-500">PPC %<input value={ppc} onChange={(e) => setPpc(e.target.value)} inputMode="decimal" className={field} /></label> : <label className="text-xs text-slate-500">Ship cost<input value={shipCost} onChange={(e) => setShipCost(e.target.value)} inputMode="decimal" className={field} /></label>}
@@ -274,7 +274,7 @@ type ManualRowInput = {
   ppcPct: number | null;
   miscCost: number | null;
   dealPct: number | null;
-  temuPlatformPrice: number | null;
+  temuBasePrice: number | null;
   temuShipping: number | null;
   temuShipCost: number | null;
   temuFulfilment: number | null;
@@ -584,8 +584,8 @@ function TemuTable({
   }, [rows, sort, draftOf]);
   const headers: Array<{ key: TemuSort; label: string }> = [
     { key: "product", label: "Product" },
-    { key: "platform", label: "Platform" },
     { key: "base", label: "Base" },
+    { key: "platform", label: "Platform" },
     { key: "shipping", label: "Cust. ship" },
     { key: "est", label: "Est rev" },
     { key: "exVat", label: "Ex VAT" },
@@ -609,7 +609,7 @@ function TemuTable({
     onSave({
       mappingId: row.mappingId,
       inputId: row.inputId,
-      temuPlatformPrice: parseNum(draft.platform),
+      temuBasePrice: parseNum(draft.base),
       temuShipping: parseNum(draft.shipping),
       temuShipCost: parseNum(draft.shipCost),
       temuFulfilment: parseNum(draft.fulfilment),
@@ -624,7 +624,7 @@ function TemuTable({
           count={selected.size}
           pending={pending}
           fields={[
-            { id: "platform", label: "Platform price" },
+            { id: "base", label: "Base price" },
             { id: "shipping", label: "Cust. ship" },
             { id: "shipCost", label: "Ship cost" },
             { id: "fulfilment", label: "Fulfilment" },
@@ -641,7 +641,7 @@ function TemuTable({
               inputs.push({
                 mappingId: row.mappingId,
                 inputId: row.inputId,
-                temuPlatformPrice: parseNum(next.platform),
+                temuBasePrice: parseNum(next.base),
                 temuShipping: parseNum(next.shipping),
                 temuShipCost: parseNum(next.shipCost),
                 temuFulfilment: parseNum(next.fulfilment),
@@ -686,8 +686,8 @@ function TemuTable({
                       {row.manual && row.inputId && canEdit ? <button type="button" className="text-[11px] text-red-600" onClick={() => onDelete(row.inputId!)}>Remove</button> : null}
                     </div>
                   </td>
-                  <Num value={draft.platform} disabled={!canEdit || pending} onChange={(platform) => onDraft(row, { ...draft, platform })} onBlur={(platform) => { const next = { ...draft, platform }; onDraft(row, next); persist(row, next); }} />
-                  <Money v={calc.base.basePrice} />
+                  <Num value={draft.base} disabled={!canEdit || pending} onChange={(base) => onDraft(row, { ...draft, base })} onBlur={(base) => { const next = { ...draft, base }; onDraft(row, next); persist(row, next); }} />
+                  <Money v={calc.platformPrice} />
                   <Num value={draft.shipping} disabled={!canEdit || pending} onChange={(shipping) => onDraft(row, { ...draft, shipping })} onBlur={(shipping) => { const next = { ...draft, shipping }; onDraft(row, next); persist(row, next); }} />
                   <Money v={calc.base.estRev} />
                   <Money v={calc.base.exclVat} />
@@ -720,8 +720,8 @@ function temuSortValue(row: PricingTemuRow, draft: TemuDraft, key: TemuSort): st
   const landing = row.manual ? parseNum(draft.landing) ?? 0 : row.landing ?? 0;
   switch (key) {
     case "product": return row.productName;
-    case "platform": return parseNum(draft.platform) ?? 0;
-    case "base": return c.base.basePrice;
+    case "base": return parseNum(draft.base) ?? 0;
+    case "platform": return c.platformPrice;
     case "shipping": return c.base.customerShipping;
     case "est": return c.base.estRev;
     case "exVat": return c.base.exclVat;

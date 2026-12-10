@@ -2941,6 +2941,7 @@ create table if not exists public.pricing_manual_inputs (
   ppc_pct numeric(8,4),
   deal_pct numeric(8,4),
   channel_mode text check (channel_mode is null or channel_mode in ('fba', 'fbm')),
+  temu_base_price numeric(12,4),
   temu_platform_price numeric(12,4),
   temu_shipping numeric(12,4),
   temu_ship_cost numeric(12,4),

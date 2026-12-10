@@ -15,6 +15,7 @@ export type PricingSaveInput = {
   miscCost?: number | null;
   ppcPct?: number | null;
   dealPct?: number | null;
+  temuBasePrice?: number | null;
   temuPlatformPrice?: number | null;
   temuShipping?: number | null;
   temuShipCost?: number | null;
@@ -51,6 +52,7 @@ function payloadFrom(input: PricingSaveInput) {
   if ("miscCost" in input) row.misc_cost = numOrNull(input.miscCost);
   if ("ppcPct" in input) row.ppc_pct = numOrNull(input.ppcPct);
   if ("dealPct" in input) row.deal_pct = numOrNull(input.dealPct);
+  if ("temuBasePrice" in input) row.temu_base_price = numOrNull(input.temuBasePrice);
   if ("temuPlatformPrice" in input) row.temu_platform_price = numOrNull(input.temuPlatformPrice);
   if ("temuShipping" in input) row.temu_shipping = numOrNull(input.temuShipping);
   if ("temuShipCost" in input) row.temu_ship_cost = numOrNull(input.temuShipCost);
@@ -110,6 +112,7 @@ export async function createManualPricingRow(
     ppcPct?: number | null;
     miscCost?: number | null;
     dealPct?: number | null;
+    temuBasePrice?: number | null;
     temuPlatformPrice?: number | null;
     temuShipping?: number | null;
     temuShipCost?: number | null;
@@ -135,6 +138,7 @@ export async function createManualPricingRow(
       ppc_pct: numOrNull(input.ppcPct),
       misc_cost: numOrNull(input.miscCost),
       deal_pct: input.sheet === "temu" ? numOrNull(input.temuDealPct) : numOrNull(input.dealPct),
+      temu_base_price: numOrNull(input.temuBasePrice),
       temu_platform_price: numOrNull(input.temuPlatformPrice),
       temu_shipping: numOrNull(input.temuShipping),
       temu_ship_cost: numOrNull(input.temuShipCost),

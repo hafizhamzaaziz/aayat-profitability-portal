@@ -50,7 +50,7 @@ export type AmazonCalc = {
 };
 
 export type TemuCalcInput = {
-  platformPrice: number;
+  basePrice: number;
   customerShipping: number;
   shipCost: number;
   fulfilment: number;
@@ -78,6 +78,7 @@ export type TemuLine = {
 
 export type TemuCalc = {
   listBasePrice: number;
+  platformPrice: number;
   base: TemuLine;
   deal: TemuLine;
 };
@@ -150,9 +151,14 @@ export function calcAmazon(input: AmazonCalcInput): AmazonCalc {
   };
 }
 
-/** Temu base price from the platform (list) price: ((price × 85%) − 2) / 1.2 */
+/** Temu base from a platform price already saved: ((price × 85%) − 2) / 1.2 */
 export function temuBasePrice(platformPrice: number) {
   return (Math.max(0, n(platformPrice)) * TEMU_KEEP - TEMU_SHIP_DEDUCT) / (1 + VAT_RATE);
+}
+
+/** Platform (list) price implied by the base you enter: (base × 1.2 + 2) / 0.85 */
+export function temuPlatformPrice(basePrice: number) {
+  return (Math.max(0, n(basePrice)) * (1 + VAT_RATE) + TEMU_SHIP_DEDUCT) / TEMU_KEEP;
 }
 
 function temuLine(input: { basePrice: number; customerShipping: number; shipCost: number; fulfilment: number; landing: number }): TemuLine {
@@ -189,7 +195,7 @@ function temuLine(input: { basePrice: number; customerShipping: number; shipCost
 }
 
 export function calcTemu(input: TemuCalcInput): TemuCalc {
-  const listBase = temuBasePrice(input.platformPrice);
+  const listBase = Math.max(0, n(input.basePrice));
   const dealPct = Math.min(100, Math.max(0, n(input.dealPct)));
   const shared = {
     customerShipping: input.customerShipping,
@@ -199,6 +205,7 @@ export function calcTemu(input: TemuCalcInput): TemuCalc {
   };
   return {
     listBasePrice: listBase,
+    platformPrice: temuPlatformPrice(listBase),
     base: temuLine({ ...shared, basePrice: listBase }),
     deal: temuLine({ ...shared, basePrice: listBase * (1 - dealPct / 100) }),
   };
