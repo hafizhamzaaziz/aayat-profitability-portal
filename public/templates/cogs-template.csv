@@ -1,4 +1,4 @@
-Product Name,SKU,Unit Cost,Includes VAT
-Example Widget,SKU-001,5.40,Yes
-Example Gadget,SKU-002,14.40,Yes
-Premium Item,SKU-003,8.70,Yes
+Product Name,SKU,Unit Cost,Includes VAT,Shipping Cost,Handling Cost
+Example Widget,SKU-001,5.40,Yes,0,0.25
+Example Gadget FBM,SKU-002,14.40,Yes,2.50,0.25
+Premium Item,SKU-003,8.70,Yes,0,0.40

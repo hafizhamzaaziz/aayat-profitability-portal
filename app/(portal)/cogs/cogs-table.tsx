@@ -21,6 +21,8 @@ type CogsRow = {
   sku_mapping_id: string | null;
   unit_cost: number;
   includes_vat: boolean;
+  shipping_cost: number;
+  handling_cost: number;
   effective_from: string;
   updated_at: string;
 };
@@ -30,6 +32,8 @@ type CogsHistoryRow = {
   sku: string;
   unit_cost: number;
   includes_vat: boolean;
+  shipping_cost: number;
+  handling_cost: number;
   effective_from: string;
   created_at: string;
 };
@@ -42,6 +46,8 @@ type CogsDraft = {
   sku: string;
   unitCost: string;
   includesVat: boolean;
+  shippingCost: string;
+  handlingCost: string;
   effectiveFrom: string;
 };
 
@@ -51,6 +57,8 @@ function draftFromRow(row: CogsRow): CogsDraft {
     sku: row.sku,
     unitCost: String(row.unit_cost),
     includesVat: Boolean(row.includes_vat),
+    shippingCost: String(row.shipping_cost ?? 0),
+    handlingCost: String(row.handling_cost ?? 0),
     effectiveFrom: row.effective_from,
   };
 }
@@ -73,6 +81,8 @@ export default function CogsTable({ accountId, canEdit }: Props) {
   const [newSku, setNewSku] = useState("");
   const [newCost, setNewCost] = useState("");
   const [newIncludesVat, setNewIncludesVat] = useState(false);
+  const [newShippingCost, setNewShippingCost] = useState("");
+  const [newHandlingCost, setNewHandlingCost] = useState("");
   const [newEffectiveFrom, setNewEffectiveFrom] = useState(todayIso);
   const [importIncludesVat, setImportIncludesVat] = useState(true);
   const [importEffectiveFrom, setImportEffectiveFrom] = useState(todayIso);
@@ -84,6 +94,8 @@ export default function CogsTable({ accountId, canEdit }: Props) {
   const [importSkuCol, setImportSkuCol] = useState("");
   const [importCostCol, setImportCostCol] = useState("");
   const [importVatCol, setImportVatCol] = useState("");
+  const [importShippingCol, setImportShippingCol] = useState("");
+  const [importHandlingCol, setImportHandlingCol] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [historySku, setHistorySku] = useState<string | null>(null);
   const [historyRows, setHistoryRows] = useState<CogsHistoryRow[]>([]);
@@ -180,7 +192,10 @@ export default function CogsTable({ accountId, canEdit }: Props) {
       const trimmedSearch = activeSearch.trim();
       let cogsQuery = supabase
         .from("cogs")
-        .select("id, sku, sku_mapping_id, unit_cost, includes_vat, effective_from, updated_at", { count: "exact" })
+        .select(
+          "id, sku, sku_mapping_id, unit_cost, includes_vat, shipping_cost, handling_cost, effective_from, updated_at",
+          { count: "exact" }
+        )
         .eq("account_id", accountId)
         .order("sku", { ascending: true });
 
@@ -212,6 +227,8 @@ export default function CogsTable({ accountId, canEdit }: Props) {
         sku_mapping_id: row.sku_mapping_id ? String(row.sku_mapping_id) : null,
         unit_cost: Number(row.unit_cost || 0),
         includes_vat: Boolean(row.includes_vat),
+        shipping_cost: Number(row.shipping_cost || 0),
+        handling_cost: Number(row.handling_cost || 0),
         effective_from: String(row.effective_from || todayIso),
         updated_at: String(row.updated_at),
       }));
@@ -272,12 +289,18 @@ export default function CogsTable({ accountId, canEdit }: Props) {
       const supabase = createClient();
       const { data, error: historyError } = await supabase
         .from("cogs_history")
-        .select("id, sku, unit_cost, includes_vat, effective_from, created_at")
+        .select("id, sku, unit_cost, includes_vat, shipping_cost, handling_cost, effective_from, created_at")
         .eq("account_id", accountId)
         .eq("sku", sku)
         .order("effective_from", { ascending: false });
       if (historyError) throw historyError;
-      setHistoryRows((data || []) as CogsHistoryRow[]);
+      setHistoryRows(
+        (data || []).map((h) => ({
+          ...h,
+          shipping_cost: Number(h.shipping_cost || 0),
+          handling_cost: Number(h.handling_cost || 0),
+        })) as CogsHistoryRow[]
+      );
     } catch (err) {
       setError(getErrorMessage(err, "Failed to load COGS history."));
     } finally {
@@ -293,12 +316,16 @@ export default function CogsTable({ accountId, canEdit }: Props) {
         sku: newSku,
         unitCost: Number(newCost),
         includesVat: newIncludesVat,
+        shippingCost: Number(newShippingCost || 0),
+        handlingCost: Number(newHandlingCost || 0),
         effectiveFrom: newEffectiveFrom,
       });
       setNewProductName("");
       setNewSku("");
       setNewCost("");
       setNewIncludesVat(false);
+      setNewShippingCost("");
+      setNewHandlingCost("");
       setMessage(`COGS version added.${touchedReports > 0 ? ` Recalculated ${touchedReports} report(s).` : ""}`);
       await loadRows();
     } catch (err) {
@@ -313,9 +340,26 @@ export default function CogsTable({ accountId, canEdit }: Props) {
     }
   };
 
-  const updateRow = async (id: string, productName: string, sku: string, unitCost: number, includesVat: boolean, effectiveFrom: string) => {
+  const updateRow = async (
+    id: string,
+    productName: string,
+    sku: string,
+    unitCost: number,
+    includesVat: boolean,
+    shippingCost: number,
+    handlingCost: number,
+    effectiveFrom: string
+  ) => {
     try {
-      const touchedReports = await applyCogsVersion({ productName, sku, unitCost, includesVat, effectiveFrom });
+      const touchedReports = await applyCogsVersion({
+        productName,
+        sku,
+        unitCost,
+        includesVat,
+        shippingCost,
+        handlingCost,
+        effectiveFrom,
+      });
       setMessage(`COGS version saved.${touchedReports > 0 ? ` Recalculated ${touchedReports} report(s).` : ""}`);
       await loadRows();
       if (historySku === sku.trim().toUpperCase()) {
@@ -407,6 +451,8 @@ export default function CogsTable({ accountId, canEdit }: Props) {
             sku: draft.sku,
             unitCost: Number(draft.unitCost),
             includesVat: draft.includesVat,
+            shippingCost: Number(draft.shippingCost || 0),
+            handlingCost: Number(draft.handlingCost || 0),
             effectiveFrom: draft.effectiveFrom,
           },
           { skipRecalc: true }
@@ -531,7 +577,9 @@ export default function CogsTable({ accountId, canEdit }: Props) {
       setImportSkuCol(pickColumn(headers, ["sku", "asin", "itemid", "reference", "itemcode"]));
       setImportCostCol(pickColumn(headers, ["unitcost", "cost", "cogs", "buyingprice", "purchasecost"]));
       setImportVatCol(pickColumn(headers, ["includesvat", "includevat", "incvat", "vatincluded", "vat"]));
-      setMessage("File loaded. Confirm Product Name, SKU and Cost columns, then click Import.");
+      setImportShippingCol(pickColumn(headers, ["shippingcost", "fbmshipping", "shippingexvat", "shipping"]));
+      setImportHandlingCol(pickColumn(headers, ["handlingcost", "handling", "packaging"]));
+      setMessage("File loaded. Confirm columns, then click Import.");
     } catch (err) {
       const msg = getErrorMessage(err, "Failed to import COGS file.");
       const columnHint = msg.includes("includes_vat")
@@ -562,7 +610,15 @@ export default function CogsTable({ accountId, canEdit }: Props) {
     try {
       const dedup = new Map<
         string,
-        { product_name: string; sku: string; unit_cost: number; includes_vat: boolean; effective_from: string }
+        {
+          product_name: string;
+          sku: string;
+          unit_cost: number;
+          includes_vat: boolean;
+          shipping_cost: number;
+          handling_cost: number;
+          effective_from: string;
+        }
       >();
       for (const row of importRows) {
         const productName = normalizeProductName(row[importNameCol] ?? "");
@@ -576,11 +632,15 @@ export default function CogsTable({ accountId, canEdit }: Props) {
           const raw = String(row[importVatCol] ?? "").trim();
           if (raw !== "") includesVat = parseYesNo(raw);
         }
+        const shippingCost = importShippingCol ? Number(parseMoney(row[importShippingCol]).toFixed(2)) : 0;
+        const handlingCost = importHandlingCol ? Number(parseMoney(row[importHandlingCol]).toFixed(2)) : 0;
         dedup.set(sku, {
           product_name: productName,
           sku,
           unit_cost: unitCost,
           includes_vat: includesVat,
+          shipping_cost: Math.max(0, shippingCost),
+          handling_cost: Math.max(0, handlingCost),
           effective_from: importEffectiveFrom,
         });
       }
@@ -596,6 +656,8 @@ export default function CogsTable({ accountId, canEdit }: Props) {
           sku: item.sku,
           unitCost: item.unit_cost,
           includesVat: item.includes_vat,
+          shippingCost: item.shipping_cost,
+          handlingCost: item.handling_cost,
           effectiveFrom: item.effective_from,
         }, { skipRecalc: true });
       }
@@ -631,7 +693,7 @@ export default function CogsTable({ accountId, canEdit }: Props) {
     <div className="space-y-4">
       {canEdit ? (
         <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4">
-          <div className="grid gap-3 md:grid-cols-[1.2fr_1fr_160px_180px_180px_auto]">
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
             <input
               value={newProductName}
               onChange={(event) => setNewProductName(event.target.value)}
@@ -658,8 +720,28 @@ export default function CogsTable({ accountId, canEdit }: Props) {
                 checked={newIncludesVat}
                 onChange={(event) => setNewIncludesVat(event.target.checked)}
               />
-              Includes VAT
+              Unit cost includes VAT
             </label>
+            <input
+              value={newShippingCost}
+              onChange={(event) => setNewShippingCost(event.target.value)}
+              type="number"
+              step="0.01"
+              min="0"
+              placeholder="Shipping FBM (ex VAT)"
+              title="Per-unit FBM shipping entered ex VAT. System reclaims VAT like unit cost."
+              className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+            <input
+              value={newHandlingCost}
+              onChange={(event) => setNewHandlingCost(event.target.value)}
+              type="number"
+              step="0.01"
+              min="0"
+              placeholder="Handling (non-VAT)"
+              title="Per-unit handling for FBA and FBM. Non-VAT — no reclaim."
+              className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
             <label className="rounded-xl border border-slate-300 px-3 py-2 text-sm">
               <span className="mb-1 block text-xs uppercase tracking-wide text-slate-500">Effective From</span>
               <input
@@ -676,11 +758,15 @@ export default function CogsTable({ accountId, canEdit }: Props) {
               Add SKU
             </button>
           </div>
+          <p className="text-xs text-slate-500">
+            Shipping (FBM only) is entered ex VAT — the system reclaims VAT the same way as unit cost. Handling (FBA + FBM) is non-VAT only.
+          </p>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs text-slate-600">
-              Upload columns: <span className="font-semibold">Product Name, SKU, Unit Cost</span> and an optional{" "}
-              <span className="font-semibold">Includes VAT</span> (Yes/No) column. The VAT default &amp; effective date are set below.
+              Upload columns: <span className="font-semibold">Product Name, SKU, Unit Cost</span> plus optional{" "}
+              <span className="font-semibold">Includes VAT</span>, <span className="font-semibold">Shipping Cost</span>, and{" "}
+              <span className="font-semibold">Handling Cost</span>.
             </p>
             <a
               href="/templates/cogs-template.csv"
@@ -724,7 +810,7 @@ export default function CogsTable({ accountId, canEdit }: Props) {
           </div>
 
           {importRows.length > 0 ? (
-            <div className="grid gap-3 rounded-xl border border-slate-200 bg-white p-3 md:grid-cols-[1fr_1fr_1fr_1fr_auto]">
+            <div className="grid gap-3 rounded-xl border border-slate-200 bg-white p-3 md:grid-cols-3 xl:grid-cols-6">
               <div>
                 <label className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-500">Name Column</label>
                 <select
@@ -787,7 +873,41 @@ export default function CogsTable({ accountId, canEdit }: Props) {
                   ))}
                 </select>
               </div>
-              <div className="flex items-end">
+              <div>
+                <label className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Shipping (FBM) Column
+                </label>
+                <select
+                  value={importShippingCol}
+                  onChange={(event) => setImportShippingCol(event.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-2 py-2 text-sm"
+                >
+                  <option value="">None (0)</option>
+                  {importHeaders.map((header) => (
+                    <option key={header} value={header}>
+                      {header}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Handling Column
+                </label>
+                <select
+                  value={importHandlingCol}
+                  onChange={(event) => setImportHandlingCol(event.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-2 py-2 text-sm"
+                >
+                  <option value="">None (0)</option>
+                  {importHeaders.map((header) => (
+                    <option key={header} value={header}>
+                      {header}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex items-end md:col-span-3 xl:col-span-6">
                 <button
                   type="button"
                   onClick={runImport}
@@ -899,6 +1019,8 @@ export default function CogsTable({ accountId, canEdit }: Props) {
                 </button>
               </th>
               <th className="px-4 py-3">Includes VAT</th>
+              <th className="px-4 py-3">Shipping FBM (ex VAT)</th>
+              <th className="px-4 py-3">Handling (non-VAT)</th>
               <th className="px-4 py-3">
                 <button type="button" onClick={() => toggleSort("effective_from")} className="font-semibold uppercase tracking-wide hover:text-slate-700">
                   Effective From{sortIndicator("effective_from")}
@@ -911,13 +1033,13 @@ export default function CogsTable({ accountId, canEdit }: Props) {
           <tbody>
             {loading ? (
               <tr>
-                <td className="px-4 py-4 text-slate-500" colSpan={canEdit ? 9 : 7}>
+                <td className="px-4 py-4 text-slate-500" colSpan={canEdit ? 11 : 9}>
                   Loading COGS...
                 </td>
               </tr>
             ) : rows.length === 0 ? (
               <tr>
-                <td className="px-4 py-4 text-slate-500" colSpan={canEdit ? 9 : 7}>
+                <td className="px-4 py-4 text-slate-500" colSpan={canEdit ? 11 : 9}>
                   No COGS rows found for this account.
                 </td>
               </tr>
@@ -967,6 +1089,8 @@ export default function CogsTable({ accountId, canEdit }: Props) {
                     <th className="px-2 py-1">Effective From</th>
                     <th className="px-2 py-1">Unit Cost</th>
                     <th className="px-2 py-1">Inc VAT</th>
+                    <th className="px-2 py-1">Shipping</th>
+                    <th className="px-2 py-1">Handling</th>
                     <th className="px-2 py-1">Recorded</th>
                   </tr>
                 </thead>
@@ -976,6 +1100,8 @@ export default function CogsTable({ accountId, canEdit }: Props) {
                       <td className="px-2 py-1">{new Date(`${h.effective_from}T00:00:00`).toLocaleDateString("en-GB")}</td>
                       <td className="px-2 py-1">{Number(h.unit_cost).toFixed(2)}</td>
                       <td className="px-2 py-1">{h.includes_vat ? "Yes" : "No"}</td>
+                      <td className="px-2 py-1">{Number(h.shipping_cost || 0).toFixed(2)}</td>
+                      <td className="px-2 py-1">{Number(h.handling_cost || 0).toFixed(2)}</td>
                       <td className="px-2 py-1">{new Date(h.created_at).toLocaleString("en-GB")}</td>
                     </tr>
                   ))}
@@ -1053,7 +1179,16 @@ function EditableCogsRow({
   onToggleSelect: (id: string) => void;
   draft: CogsDraft;
   onDraftChange: (id: string, patch: Partial<CogsDraft>) => void;
-  onSave: (id: string, productName: string, sku: string, unitCost: number, includesVat: boolean, effectiveFrom: string) => Promise<void>;
+  onSave: (
+    id: string,
+    productName: string,
+    sku: string,
+    unitCost: number,
+    includesVat: boolean,
+    shippingCost: number,
+    handlingCost: number,
+    effectiveFrom: string
+  ) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onHistory: (sku: string) => Promise<void>;
 }) {
@@ -1061,11 +1196,15 @@ function EditableCogsRow({
   const sku = draft.sku;
   const unitCost = draft.unitCost;
   const includesVat = draft.includesVat;
+  const shippingCost = draft.shippingCost;
+  const handlingCost = draft.handlingCost;
   const effectiveFrom = draft.effectiveFrom;
   const setProductName = (value: string) => onDraftChange(row.id, { productName: value });
   const setSku = (value: string) => onDraftChange(row.id, { sku: value });
   const setUnitCost = (value: string) => onDraftChange(row.id, { unitCost: value });
   const setIncludesVat = (value: boolean) => onDraftChange(row.id, { includesVat: value });
+  const setShippingCost = (value: string) => onDraftChange(row.id, { shippingCost: value });
+  const setHandlingCost = (value: string) => onDraftChange(row.id, { handlingCost: value });
   const setEffectiveFrom = (value: string) => onDraftChange(row.id, { effectiveFrom: value });
   const [menuOpen, setMenuOpen] = useState(false);
 
@@ -1143,6 +1282,36 @@ function EditableCogsRow({
       <td className="px-4 py-3">
         {canEdit ? (
           <input
+            value={shippingCost}
+            onChange={(event) => setShippingCost(event.target.value)}
+            type="number"
+            step="0.01"
+            min="0"
+            title="FBM shipping entered ex VAT; VAT reclaim matches unit cost"
+            className="w-full rounded-lg border border-slate-300 px-2 py-1"
+          />
+        ) : (
+          <span>{Number(row.shipping_cost || 0).toFixed(2)}</span>
+        )}
+      </td>
+      <td className="px-4 py-3">
+        {canEdit ? (
+          <input
+            value={handlingCost}
+            onChange={(event) => setHandlingCost(event.target.value)}
+            type="number"
+            step="0.01"
+            min="0"
+            title="Handling for FBA and FBM — non-VAT, no reclaim"
+            className="w-full rounded-lg border border-slate-300 px-2 py-1"
+          />
+        ) : (
+          <span>{Number(row.handling_cost || 0).toFixed(2)}</span>
+        )}
+      </td>
+      <td className="px-4 py-3">
+        {canEdit ? (
+          <input
             value={effectiveFrom}
             onChange={(event) => setEffectiveFrom(event.target.value)}
             type="date"
@@ -1170,7 +1339,16 @@ function EditableCogsRow({
                   type="button"
                   onClick={() => {
                     setMenuOpen(false);
-                    void onSave(row.id, productName, sku, Number(unitCost), includesVat, effectiveFrom);
+                    void onSave(
+                      row.id,
+                      productName,
+                      sku,
+                      Number(unitCost),
+                      includesVat,
+                      Number(shippingCost || 0),
+                      Number(handlingCost || 0),
+                      effectiveFrom
+                    );
                   }}
                   className="block w-full rounded-md px-3 py-1.5 text-left text-xs font-semibold text-slate-700 hover:bg-slate-100"
                 >

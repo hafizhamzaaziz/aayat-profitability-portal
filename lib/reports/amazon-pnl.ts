@@ -10,7 +10,10 @@
  *
  * Methodology (must stay aligned with the portal's Amazon accrual model):
  *   • Include Released + Deferred transactions.
- *   • product_sales / postage_credits / promotional_rebates are EX-VAT.
+ *   • product_sales / postage_credits / promotional_rebates are EX-VAT when
+ *     the tax columns are filled in. If every tax column is zero and the
+ *     account VAT rate is above 0, those sales lines are VAT-inclusive:
+ *     divide by 1+rate and book the removed VAT as output VAT.
  *   • product_sales_tax / shipping_credits_tax / giftwrap_credits_tax /
  *     promotional_rebates_tax are OUTPUT VAT.
  *   • marketplace_withheld_tax (negative) → reduces output VAT remitted to HMRC.
@@ -33,6 +36,7 @@
  *   • Transfers: cash payouts; informational only.
  */
 
+import { amazonGeneratedReturnParentSku } from "@/lib/amazon/ignored-skus";
 import type { CogsLookup, CogsVersion, DerivedTotals, PnL } from "./types";
 import { VAT_RATE_DEFAULT } from "./types";
 
@@ -308,7 +312,7 @@ type DeferredRow =
  * or for CSV use `papaparse` with `header: false`. Headers are matched by
  * substring so different Amazon export variants work.
  */
-export function computeAmazonPnl(rows: RawRow[]): PnL {
+export function computeAmazonPnl(rows: RawRow[], options?: { vatRatePct?: number }): PnL {
   const p = emptyPnl();
   if (!rows.length) return p;
 
@@ -320,6 +324,8 @@ export function computeAmazonPnl(rows: RawRow[]): PnL {
   const idx = buildFieldIndex(headerRow);
   const dataRows = rows.slice(headerIdx + 1);
   const deferred: DeferredRow[] = [];
+  let salesRowsWithTax = 0;
+  let salesRowsWithoutTax = 0;
 
   for (const row of dataRows) {
     if (!row) continue;
@@ -363,6 +369,12 @@ export function computeAmazonPnl(rows: RawRow[]): PnL {
       p.outputVatGiftwrap += ovg;
       p.outputVatPromoRebates += ovpr;
       p.marketplaceWithheldTax += mw;
+
+      if (Math.abs(ps) + Math.abs(pc) + Math.abs(pr) > 0.0001) {
+        const tax = Math.abs(ovp) + Math.abs(ovs) + Math.abs(ovg) + Math.abs(ovpr) + Math.abs(mw);
+        if (tax > 0.0001) salesRowsWithTax += 1;
+        else salesRowsWithoutTax += 1;
+      }
 
       const sf = getNum(row, idx, "selling_fees");
       const ff = getNum(row, idx, "fba_fees");
@@ -470,7 +482,49 @@ export function computeAmazonPnl(rows: RawRow[]): PnL {
     }
   }
 
+  applyInclusiveSalesVat(p, Number(options?.vatRatePct || 0), salesRowsWithTax, salesRowsWithoutTax);
   return p;
+}
+
+/**
+ * A 20% account whose Amazon file has no tax amounts is the non-registered
+ * export: product sales, postage and rebates are the customer price including
+ * VAT. Split those into ex-VAT sales and output VAT. Fees are untouched.
+ * A file that already has any tax amount keeps today's ex-VAT sales treatment.
+ */
+function applyInclusiveSalesVat(p: PnL, vatRatePct: number, salesRowsWithTax: number, salesRowsWithoutTax: number) {
+  if (!(vatRatePct > 0) || salesRowsWithoutTax === 0) return;
+  if (salesRowsWithTax > 0) {
+    p.salesVatNote =
+      "Sales VAT: some rows have a tax amount and some do not. Sales were left excluding VAT because the tax column is present on part of the file.";
+    return;
+  }
+  const rate = vatRatePct / 100;
+  const peel = (gross: number) => gross / (1 + rate);
+  const vatOf = (gross: number) => gross - peel(gross);
+
+  p.outputVatProduct += vatOf(p.productSales);
+  p.outputVatShipping += vatOf(p.postageCredits);
+  p.outputVatPromoRebates += vatOf(p.promotionalRebates);
+  p.productSales = peel(p.productSales);
+  p.productSalesPositive = peel(p.productSalesPositive);
+  p.productSalesRefunds = peel(p.productSalesRefunds);
+  p.postageCredits = peel(p.postageCredits);
+  p.promotionalRebates = peel(p.promotionalRebates);
+
+  const peelMap = (amounts: Record<string, number>, vat: Record<string, number>) => {
+    for (const sku of Object.keys(amounts)) {
+      const gross = amounts[sku] || 0;
+      amounts[sku] = peel(gross);
+      vat[sku] = (vat[sku] || 0) + vatOf(gross);
+    }
+  };
+  peelMap(p.skuProductSales, p.skuOutputVatProduct);
+  peelMap(p.skuPostageCredits, p.skuOutputVatShipping);
+  peelMap(p.skuPromoRebates, p.skuOutputVatPromo);
+
+  p.salesVatNote =
+    `Sales VAT: tax columns are empty, so product sales, postage and rebates were treated as including ${vatRatePct}% VAT. The VAT removed is output VAT. Fees and ads stay input VAT.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -507,11 +561,8 @@ export function costForSku(
 ): CogsVersion | null {
   const direct = resolveCogsVersion(cogsLookup, sku, txDateIso);
   if (direct) return direct;
-  if (sku.toLowerCase().startsWith("amzn.gr.")) {
-    const rest = sku.slice("amzn.gr.".length);
-    const parent = rest.split("-")[0];
-    if (parent) return resolveCogsVersion(cogsLookup, parent, txDateIso);
-  }
+  const parent = amazonGeneratedReturnParentSku(sku);
+  if (parent) return resolveCogsVersion(cogsLookup, parent, txDateIso);
   return null;
 }
 
@@ -583,8 +634,12 @@ export function deriveTotals(input: {
   const inputVatAdvertising = -p.advertisingVat;
 
   // COGS: time-versioned, with per-SKU includes-VAT split out for input VAT.
+  // Shipping (FBM) is entered ex-VAT and gets the same reclaim treatment as
+  // ex-VAT unit cost. Handling is non-VAT (no reclaim).
   let cogsExVat = 0;     // negative
-  let cogsVat = 0;       // positive (input VAT reclaim)
+  let shippingExVat = 0; // negative
+  let handlingExVat = 0; // negative
+  let cogsVat = 0;       // positive (input VAT reclaim on COGS + FBM shipping)
   let matchedCogsPositive = 0;
   let matchedSkus = 0;
   let unmatchedSkus = 0;
@@ -614,6 +669,12 @@ export function deriveTotals(input: {
         cogsVat += cv.unitCost * u * cogsVatReclaimFraction * vatRate;
       }
     }
+    const ship = Number(cv.shippingCost) || 0;
+    shippingExVat += -ship * u;
+    if (ship > 0 && vatRate > 0 && cogsVatReclaimFraction > 0) {
+      cogsVat += ship * u * cogsVatReclaimFraction * vatRate;
+    }
+    handlingExVat += -(Number(cv.handlingCost) || 0) * u;
   }
 
   const totalAmazonFeesExvat =
@@ -636,14 +697,17 @@ export function deriveTotals(input: {
 
   const totalInputVatIncludingCogs = totalInputVatAmazonFees + cogsVat;
 
-  const grossProfit = netSales + cogsExVat;
-  const operatingProfit = netSales + p.fbaReimbursements + cogsExVat + totalAmazonFeesExvat;
+  const productCosts = cogsExVat + shippingExVat + handlingExVat;
+  const grossProfit = netSales + productCosts;
+  const operatingProfit = netSales + p.fbaReimbursements + productCosts + totalAmazonFeesExvat;
   const vatPayable = outputVatPayableToHmrc - totalInputVatIncludingCogs;
 
   return {
     netSales: round2(netSales),
     fbaReimbursements: round2(p.fbaReimbursements),
     cogs: round2(cogsExVat),
+    shipping: round2(shippingExVat),
+    handling: round2(handlingExVat),
     grossProfit: round2(grossProfit),
     totalAmazonFeesExvat: round2(totalAmazonFeesExvat),
     operatingProfit: round2(operatingProfit),

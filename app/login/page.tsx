@@ -1,21 +1,38 @@
 import type { Metadata } from "next";
 import Image from "next/image";
+import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { isAuthUnavailable } from "@/lib/supabase/auth-conflict";
+import { readCookieSession, sessionIsFresh } from "@/lib/supabase/session-cookie";
 import LoginForm from "./login-form";
+
+function safeNext(next: string | undefined) {
+  if (!next || !next.startsWith("/") || next.startsWith("//") || next.startsWith("/login")) return "/dashboard";
+  if (next.includes("://") || next.includes("\\")) return "/dashboard";
+  return next;
+}
 
 export const metadata: Metadata = {
   title: "Login",
 };
 
-export default async function LoginPage() {
+export default async function LoginPage({ searchParams }: { searchParams: { next?: string } }) {
+  if (sessionIsFresh(readCookieSession(cookies().getAll()))) {
+    redirect(safeNext(searchParams.next));
+  }
+
   const supabase = createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  let user = null;
+  try {
+    const { data, error } = await supabase.auth.getUser();
+    if (!error || !isAuthUnavailable(error)) user = data.user;
+  } catch (err) {
+    if (!isAuthUnavailable(err)) throw err;
+  }
 
   if (user) {
-    redirect("/dashboard");
+    redirect(safeNext(searchParams.next));
   }
 
   return (
@@ -29,7 +46,7 @@ export default async function LoginPage() {
           className="mb-5 h-auto w-36"
           priority
         />
-        <p className="md-chip mb-3">Profitability Portal</p>
+        <p className="md-chip mb-3">Daybook</p>
         <h1 className="mb-2 text-2xl font-semibold text-[var(--md-secondary)]">Sign in</h1>
         <p className="mb-6 text-sm text-slate-600">Use your assigned email and password to continue.</p>
         <LoginForm />

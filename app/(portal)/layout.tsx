@@ -1,9 +1,10 @@
 import { Suspense } from "react";
 import AppShell from "@/components/layout/app-shell";
+import SectionLoader from "@/components/ui/section-loader";
 
 export default function PortalLayout({ children }: { children: React.ReactNode }) {
   return (
-    <Suspense fallback={<div className="p-6 text-sm text-slate-600">Loading workspace...</div>}>
+    <Suspense fallback={<SectionLoader label="Loading…" />}>
       <AppShell>{children}</AppShell>
     </Suspense>
   );

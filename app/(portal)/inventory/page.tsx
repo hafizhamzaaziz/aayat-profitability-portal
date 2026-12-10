@@ -4,10 +4,14 @@ import { getInventoryPageContext } from "./_components/page-context";
 import { InventoryShell } from "./_components/inventory-shell";
 import PlannerWorkspace from "./planner-workspace";
 
-export const metadata: Metadata = { title: "Inventory planner" };
+export const metadata: Metadata = { title: "Stocks" };
 export const dynamic = "force-dynamic";
 
-export default async function InventoryPage({ searchParams }: { searchParams: { accountId?: string } }) {
+export default async function InventoryPage({
+  searchParams,
+}: {
+  searchParams: { accountId?: string; view?: string };
+}) {
   const page = await getInventoryPageContext(searchParams.accountId);
   if (!page.ok) return page.element;
   const { supabase, account, canEdit } = page.ctx;
@@ -18,10 +22,15 @@ export default async function InventoryPage({ searchParams }: { searchParams: { 
       accountId={account.id}
       accountName={account.name}
       active="planner"
-      title="Inventory planner"
-      description="Every SKU across the whole pipeline — on order at the supplier, at the 3PL, in transit to Amazon and live at FBA — with what to order and what to ship next, worked out from real sales velocity and your lead times."
+      title="Stocks"
+      description="On-hand at FBA and 3PL, in transit, on order, and draft ship-to-FBA — plus what to order and ship next from sales velocity. Use Record stock take or CSV when counts need updating."
     >
-      <PlannerWorkspace workspace={workspace} accountId={account.id} canEdit={canEdit} />
+      <PlannerWorkspace
+        workspace={workspace}
+        accountId={account.id}
+        canEdit={canEdit}
+        initialCountMode={searchParams.view === "count"}
+      />
     </InventoryShell>
   );
 }

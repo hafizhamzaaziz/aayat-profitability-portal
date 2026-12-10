@@ -1,4 +1,5 @@
 import type { TiktokShopClient, TiktokRawOrder } from "./client";
+import type { TiktokFeeLookup } from "./finance";
 
 /**
  * Maps TikTok Shop API orders into the SAME row shape as the "All orders"
@@ -8,6 +9,9 @@ import type { TiktokShopClient, TiktokRawOrder } from "./client";
  * Each emitted row is one (order × seller-SKU) line, keyed by the export's
  * column headers. The engine groups by Order ID, counts Order Amount once per
  * order, and computes commission/VAT from there.
+ *
+ * When a Finance fee lookup is supplied, "Platform Fee Amount" is filled from
+ * settled statement transactions so P&L can skip the 12% + £0.50 estimate.
  *
  * KEY MAPPING NOTES (validate against a live response once the app is approved):
  *   - TikTok `line_items` are PER-UNIT (one entry per unit). We aggregate them
@@ -35,6 +39,7 @@ export const TIKTOK_EXPORT_HEADERS = [
   "SKU Subtotal After Discount",
   "Order Amount",
   "Order Refund Amount",
+  "Platform Fee Amount",
   "Created Time",
 ] as const;
 
@@ -56,7 +61,7 @@ function statusLabel(raw: string): string {
 }
 
 /** Build the normalized rows for a single order. */
-function mapOrderToRows(order: TiktokRawOrder): TiktokOrderRow[] {
+function mapOrderToRows(order: TiktokRawOrder, fees?: TiktokFeeLookup | null): TiktokOrderRow[] {
   const lineItems = order.line_items || [];
   if (lineItems.length === 0) return [];
 
@@ -94,6 +99,13 @@ function mapOrderToRows(order: TiktokRawOrder): TiktokOrderRow[] {
   const orderAmount = toNum(order.payment?.total_amount);
   const createdIso = new Date(order.create_time * 1000).toISOString();
   const status = statusLabel(order.status);
+  const fee = fees?.get(String(order.id));
+  // Platform fee = fee_tax + shipping_cost + adjustments attributed to the order.
+  // Blank when unsettled so the P&L falls back to 12% + £0.50.
+  const platformFee =
+    fee && fee.transactionCount > 0
+      ? Number((fee.feeTaxInclVat + fee.shippingCostInclVat + fee.adjustmentInclVat).toFixed(2))
+      : "";
 
   const rows: TiktokOrderRow[] = [];
   for (const g of groups.values()) {
@@ -109,6 +121,7 @@ function mapOrderToRows(order: TiktokRawOrder): TiktokOrderRow[] {
       "SKU Subtotal After Discount": Number(g.subtotal.toFixed(2)),
       "Order Amount": Number(orderAmount.toFixed(2)),
       "Order Refund Amount": 0,
+      "Platform Fee Amount": platformFee,
       "Created Time": createdIso,
     });
   }
@@ -123,8 +136,8 @@ export async function fetchTiktokOrderRows(
   client: TiktokShopClient,
   fromIso: string,
   toIso: string,
-  opts: { maxPages?: number } = {}
-): Promise<{ rows: TiktokOrderRow[]; orderCount: number; pages: number }> {
+  opts: { maxPages?: number; fees?: TiktokFeeLookup | null } = {}
+): Promise<{ rows: TiktokOrderRow[]; orderCount: number; pages: number; feesMatched: number }> {
   const createTimeGe = Math.floor(new Date(fromIso).getTime() / 1000);
   const createTimeLt = Math.floor(new Date(toIso).getTime() / 1000);
   if (!Number.isFinite(createTimeGe) || !Number.isFinite(createTimeLt) || createTimeGe >= createTimeLt) {
@@ -132,10 +145,12 @@ export async function fetchTiktokOrderRows(
   }
 
   const maxPages = opts.maxPages ?? 200;
+  const fees = opts.fees ?? null;
   const rows: TiktokOrderRow[] = [];
   let pageToken: string | undefined;
   let pages = 0;
   let orderCount = 0;
+  let feesMatched = 0;
 
   do {
     const { orders, nextPageToken } = await client.searchOrders({
@@ -146,7 +161,9 @@ export async function fetchTiktokOrderRows(
     });
     for (const order of orders) {
       if (DROP_STATUSES.has((order.status || "").toUpperCase())) continue;
-      const orderRows = mapOrderToRows(order);
+      const matched = Boolean(fees?.get(String(order.id))?.transactionCount);
+      if (matched) feesMatched += 1;
+      const orderRows = mapOrderToRows(order, fees);
       if (orderRows.length) {
         orderCount += 1;
         rows.push(...orderRows);
@@ -156,5 +173,5 @@ export async function fetchTiktokOrderRows(
     pages += 1;
   } while (pageToken && pages < maxPages);
 
-  return { rows, orderCount, pages };
+  return { rows, orderCount, pages, feesMatched };
 }

@@ -31,7 +31,12 @@ export default function FbaShipmentEditor({ workspace, accountId }: { workspace:
     setError(null);
     const added = need.map((r) => {
       const sku = workspace.skus.find((s) => s.mappingId === r.mappingId)!;
-      return newLine({ mappingId: r.mappingId, units: String(r.recommendedFbaUnits), packProfileId: sku.defaultPackProfileId || "" });
+      const packId =
+        sku.defaultPackProfileId ||
+        (sku.packProfileIds?.length === 1 ? sku.packProfileIds[0] : "") ||
+        sku.packProfileIds?.[0] ||
+        "";
+      return newLine({ mappingId: r.mappingId, units: String(r.recommendedFbaUnits), packProfileId: packId });
     });
     setLines([...lines.filter((l) => l.mappingId), ...added]);
   }

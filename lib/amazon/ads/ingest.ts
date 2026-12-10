@@ -3,8 +3,8 @@
  *
  * Flow per sync:
  *   1. For each profile (one per country/marketplace) the account has access to:
- *        a. Request a Sponsored Products "Advertised Product" report for
- *           [from, to] (daily granularity, SKU column).
+ *        a. Request Sponsored Products + Brands + Display spend reports for
+ *           [from, to] (daily granularity; SP/SD by SKU, SB by campaign).
  *        b. Poll until COMPLETED, download the gzipped JSON, parse rows.
  *   2. Aggregate rows by calendar month + SKU → { month: { sku: spendExvat } }.
  *   3. For each (account, month) bucket:
@@ -42,6 +42,23 @@ import { computeExpenseTotals } from "@/lib/reports/expense-totals";
 import { AMAZON_METHODOLOGY_ID } from "@/lib/reports/methodology";
 import type { SkuLine } from "@/lib/reports/types";
 import { fetchAllRows } from "@/lib/supabase/fetch-all";
+
+/** Postgrest errors are plain objects — String(err) becomes "[object Object]". */
+function formatThrown(err: unknown): string {
+  if (err instanceof Error) return err.message || String(err);
+  if (err && typeof err === "object") {
+    const o = err as Record<string, unknown>;
+    if (typeof o.message === "string" && o.message) return o.message;
+    if (typeof o.error === "string" && o.error) return o.error;
+    if (typeof o.details === "string" && o.details) return o.details;
+    try {
+      return JSON.stringify(err);
+    } catch {
+      /* ignore */
+    }
+  }
+  return String(err);
+}
 
 export type AdsSyncOptions = {
   from: string; // YYYY-MM-DD inclusive
@@ -188,8 +205,10 @@ async function replaceAdData(
   sourceFilename: string,
   matchedSkuSet: Set<string>
 ): Promise<{ matched: number; unmatched: number }> {
-  await supabase.from("report_ad_meta").delete().eq("report_id", reportId);
-  await supabase.from("report_ad_spend").delete().eq("report_id", reportId);
+  const { error: metaDelErr } = await supabase.from("report_ad_meta").delete().eq("report_id", reportId);
+  if (metaDelErr) throw metaDelErr;
+  const { error: spendDelErr } = await supabase.from("report_ad_spend").delete().eq("report_id", reportId);
+  if (spendDelErr) throw spendDelErr;
 
   let matched = 0;
   let unmatched = 0;
@@ -226,7 +245,7 @@ async function replaceAdData(
     });
   }
 
-  await supabase.from("report_ad_meta").insert({
+  const { error: metaInsErr } = await supabase.from("report_ad_meta").insert({
     report_id: reportId,
     account_id: accountId,
     source_filename: sourceFilename,
@@ -235,12 +254,30 @@ async function replaceAdData(
     matched_sku_count: matched,
     unmatched_sku_count: unmatched,
   });
+  if (metaInsErr) throw metaInsErr;
 
   for (let i = 0; i < payload.length; i += AD_INSERT_CHUNK) {
     const chunk = payload.slice(i, i + AD_INSERT_CHUNK);
     if (chunk.length) {
       const { error } = await supabase.from("report_ad_spend").insert(chunk);
       if (error) throw error;
+    }
+  }
+
+  // Guard against concurrent finalize races that re-inserted duplicates.
+  const { count: spendCount } = await supabase
+    .from("report_ad_spend")
+    .select("id", { count: "exact", head: true })
+    .eq("report_id", reportId);
+  if ((spendCount ?? 0) > payload.length) {
+    const { error: redoDel } = await supabase.from("report_ad_spend").delete().eq("report_id", reportId);
+    if (redoDel) throw redoDel;
+    for (let i = 0; i < payload.length; i += AD_INSERT_CHUNK) {
+      const chunk = payload.slice(i, i + AD_INSERT_CHUNK);
+      if (chunk.length) {
+        const { error } = await supabase.from("report_ad_spend").insert(chunk);
+        if (error) throw error;
+      }
     }
   }
 
@@ -320,7 +357,7 @@ async function recomputeReportTotals(
   const cogsLookup = await buildBridgedCogsLookup(supabase, accountId);
 
   // 4. Reuse the same engine: compute PnL → apply ad override → derive totals → per-SKU.
-  const pnl = computeAmazonPnl(aoa);
+  const pnl = computeAmazonPnl(aoa, { vatRatePct });
   if (pnl.rowsProcessed === 0) {
     return; // Transactions present but no usable rows — leave as-is.
   }
@@ -378,11 +415,13 @@ async function recomputeReportTotals(
   // 7. Recompute headline numbers (mirrors orchestrate.ts ingestMonth).
   const settlementNet = totals.netSales + totals.fbaReimbursements + totals.totalAmazonFeesExvat;
   const purchaseCost = -totals.cogs;
+  const shippingCost = -totals.shipping;
+  const handlingCost = -totals.handling;
   const outputVat = totals.outputVatPayableToHmrc;
   const inputVatFees = totals.totalInputVatAmazonFees;
   const inputVatPurchases = totals.inputVatCogs + expensesVat;
   const inputVat = inputVatFees + inputVatPurchases;
-  const netProfit = settlementNet - purchaseCost - expensesNet;
+  const netProfit = settlementNet - purchaseCost - shippingCost - handlingCost - expensesNet;
   const settlementValue = settlementNet + outputVat - inputVatFees;
   const totalFeesAbs =
     Math.abs(totals.sellingFeesExvat) +
@@ -405,6 +444,8 @@ async function recomputeReportTotals(
     pnl: {
       settlementNet: Number(settlementNet.toFixed(2)),
       purchaseCost: Number(purchaseCost.toFixed(2)),
+      shippingCost: Number(shippingCost.toFixed(2)),
+      handlingCost: Number(handlingCost.toFixed(2)),
       netProfit: Number(netProfit.toFixed(2)),
     },
     vat: {
@@ -414,6 +455,16 @@ async function recomputeReportTotals(
       finalVat: Number((outputVat - inputVat).toFixed(2)),
     },
     methodologyId: AMAZON_METHODOLOGY_ID,
+    ...(pnl.salesVatNote
+      ? {
+          warnings: [
+            ...(Array.isArray(existingBreakdown.warnings) ? (existingBreakdown.warnings as unknown[]) : [])
+              .map((w) => String(w))
+              .filter((w) => w && !w.startsWith("Sales VAT:")),
+            pnl.salesVatNote,
+          ],
+        }
+      : {}),
     adSource: {
       kind: "ads-api",
       syncedAt: new Date().toISOString(),
@@ -427,7 +478,7 @@ async function recomputeReportTotals(
     },
   };
 
-  await supabase
+  const { error: reportUpdErr } = await supabase
     .from("reports")
     .update({
       gross_sales: Number(settlementValue.toFixed(2)),
@@ -440,9 +491,11 @@ async function recomputeReportTotals(
       updated_at: new Date().toISOString(),
     })
     .eq("id", reportId);
+  if (reportUpdErr) throw reportUpdErr;
 
   // Per-SKU rows.
-  await supabase.from("report_sku_breakdowns").delete().eq("report_id", reportId);
+  const { error: skuDelErr } = await supabase.from("report_sku_breakdowns").delete().eq("report_id", reportId);
+  if (skuDelErr) throw skuDelErr;
   const skuPayload = skuLines.map((line: SkuLine) => ({
     report_id: reportId,
     account_id: accountId,
@@ -455,6 +508,8 @@ async function recomputeReportTotals(
     promo_rebates: line.promoRebates,
     net_sales: line.netSales,
     cogs: line.cogs,
+    shipping_cost: line.shippingCost,
+    handling_cost: line.handlingCost,
     selling_fees_exvat: line.sellingFeesExvat,
     fba_fees_exvat: line.fbaFeesExvat,
     other_tx_fees_exvat: line.otherTxFeesExvat,
@@ -557,47 +612,63 @@ export async function startAdsSync(input: {
       ? globalThis.crypto.randomUUID()
       : `${accountId}-${Date.now()}`;
 
+  // Campaign Manager "Total cost" = Sponsored Products + Brands + Display.
+  // Pull all three so Ads-API totals match the UI / manual Service Fees line.
+  const reportKinds = ["sp", "sb", "sd"] as const;
   const jobRows: Array<Record<string, unknown>> = [];
   for (const [countryCode, profileId] of Object.entries(profileIds)) {
     if (wantedCountries && !wantedCountries.has(countryCode.toUpperCase())) continue;
     for (const [startDate, endDate] of windows) {
-      try {
-        const { reportId } = await client.requestSpAdvertisedProductReport({
-          profileId,
-          startDate,
-          endDate,
-        });
-        jobRows.push({
-          account_id: accountId,
-          batch_id: batchId,
-          profile_id: String(profileId),
-          country_code: countryCode,
-          start_date: startDate,
-          end_date: endDate,
-          amazon_report_id: reportId,
-          status: "requested",
-          vat_rate_pct: vatRatePct,
-          cogs_vat_reclaim_pct: cogsVatReclaimPct,
-        });
-      } catch (err) {
-        // A request can be rejected (e.g. transient 425 duplicate / throttle).
-        // Record it as a failed job so the batch accounting stays correct.
-        jobRows.push({
-          account_id: accountId,
-          batch_id: batchId,
-          profile_id: String(profileId),
-          country_code: countryCode,
-          start_date: startDate,
-          end_date: endDate,
-          amazon_report_id: null,
-          status: "failed",
-          error: err instanceof Error ? err.message : String(err),
-          vat_rate_pct: vatRatePct,
-          cogs_vat_reclaim_pct: cogsVatReclaimPct,
-        });
-        warnings.push(
-          `Profile ${countryCode} (${profileId}) ${startDate}..${endDate} request failed: ${err instanceof Error ? err.message : String(err)}`
-        );
+      for (const kind of reportKinds) {
+        try {
+          const { reportId, reusedDuplicate } = await client.requestSpendReport({
+            profileId,
+            startDate,
+            endDate,
+            kind,
+          });
+          jobRows.push({
+            account_id: accountId,
+            batch_id: batchId,
+            profile_id: String(profileId),
+            country_code: countryCode,
+            start_date: startDate,
+            end_date: endDate,
+            amazon_report_id: reportId,
+            report_kind: kind,
+            status: "requested",
+            error: null,
+            vat_rate_pct: vatRatePct,
+            cogs_vat_reclaim_pct: cogsVatReclaimPct,
+          });
+          if (reusedDuplicate) {
+            warnings.push(
+              `Profile ${countryCode} ${kind.toUpperCase()} ${startDate}..${endDate}: Amazon already had this report queued — reusing ${reportId}.`
+            );
+          }
+        } catch (err) {
+          // SB/SD often 400 when the profile has never run that ad type — keep
+          // going so SP still lands. SP failure is more serious but we still
+          // record the job so the batch can finalize with partial data.
+          const message = err instanceof Error ? err.message : String(err);
+          jobRows.push({
+            account_id: accountId,
+            batch_id: batchId,
+            profile_id: String(profileId),
+            country_code: countryCode,
+            start_date: startDate,
+            end_date: endDate,
+            amazon_report_id: null,
+            report_kind: kind,
+            status: "failed",
+            error: message,
+            vat_rate_pct: vatRatePct,
+            cogs_vat_reclaim_pct: cogsVatReclaimPct,
+          });
+          warnings.push(
+            `Profile ${countryCode} ${kind.toUpperCase()} ${startDate}..${endDate} request failed: ${message}`
+          );
+        }
       }
     }
   }
@@ -617,6 +688,16 @@ export async function startAdsSync(input: {
   };
 }
 
+export type AdsJobPollStatus = {
+  id: string;
+  kind: string;
+  country: string;
+  startDate: string;
+  endDate: string;
+  amazonStatus: string;
+  ageMinutes: number;
+};
+
 export type CollectAdsSyncResult = {
   ok: boolean;
   batchId: string | null;
@@ -626,6 +707,8 @@ export type CollectAdsSyncResult = {
   finalized: boolean;
   reports: AdsSyncReportResult[];
   warnings: string[];
+  /** Live Amazon status per outstanding job — so the UI is not a blank spinner. */
+  jobStatuses: AdsJobPollStatus[];
 };
 
 /**
@@ -677,15 +760,36 @@ export async function collectAdsSync(input: {
     .order("requested_at", { ascending: true })
     .limit(maxToProcess);
   if (accountId) query = query.eq("account_id", accountId);
-  const { data: jobs, error } = await query;
+  const { data: jobsRaw, error } = await query;
   if (error) throw error;
+
+  let completed = 0;
+  let failed = 0;
+  const jobStatuses: AdsJobPollStatus[] = [];
+
+  // Amazon occasionally never completes a report. Fail jobs stuck > 90 minutes
+  // so the UI does not sit on "0 of 1 reports ready" forever.
+  const STALE_MS = 90 * 60 * 1000;
+  const nowMs = Date.now();
+  const jobs: typeof jobsRaw = [];
+  for (const job of jobsRaw || []) {
+    const requestedAt = job.requested_at ? new Date(String(job.requested_at)).getTime() : 0;
+    if (requestedAt > 0 && nowMs - requestedAt > STALE_MS) {
+      const msg = `Ads report still not ready after 90 minutes (Amazon report ${job.amazon_report_id || "n/a"}). Request a new sync.`;
+      await supabase
+        .from("ads_report_jobs")
+        .update({ status: "failed", error: msg, updated_at: new Date().toISOString() })
+        .eq("id", job.id);
+      failed += 1;
+      warnings.push(`${job.country_code} ${job.start_date}..${job.end_date}: ${msg}`);
+      continue;
+    }
+    jobs.push(job);
+  }
 
   const batchId = accountId
     ? (jobs && jobs[0]?.batch_id) || null
     : (jobs && jobs[0]?.batch_id) || null;
-
-  let completed = 0;
-  let failed = 0;
 
   // Poll + download each job. We need a client per account; cache by account.
   const clientCache = new Map<string, Awaited<ReturnType<typeof loadAdsApiClient>>["client"]>();
@@ -699,9 +803,27 @@ export async function collectAdsSync(input: {
 
   await Promise.all(
     (jobs || []).map(async (job) => {
+      const requestedAt = job.requested_at ? new Date(String(job.requested_at)).getTime() : nowMs;
+      const ageMinutes = Math.max(0, Math.round((nowMs - requestedAt) / 60_000));
+      const kind = String(job.report_kind || "sp").toUpperCase();
+      const baseStatus: AdsJobPollStatus = {
+        id: String(job.id),
+        kind,
+        country: String(job.country_code || ""),
+        startDate: String(job.start_date || ""),
+        endDate: String(job.end_date || ""),
+        amazonStatus: "CHECKING",
+        ageMinutes,
+      };
       try {
+        if (!job.amazon_report_id) {
+          baseStatus.amazonStatus = "NO_REPORT_ID";
+          jobStatuses.push(baseStatus);
+          return;
+        }
         const client = await getClient(job.account_id as string);
         const status = await client.getReport(Number(job.profile_id), job.amazon_report_id as string);
+        baseStatus.amazonStatus = status.status || "UNKNOWN";
         if (status.status === "COMPLETED" && status.url) {
           const rows = await client.downloadReport(status.url);
           const aggregate = aggregateRowsToJson(rows);
@@ -716,6 +838,7 @@ export async function collectAdsSync(input: {
             })
             .eq("id", job.id);
           completed += 1;
+          baseStatus.amazonStatus = "COMPLETED";
         } else if (status.status === "FAILURE") {
           await supabase
             .from("ads_report_jobs")
@@ -727,9 +850,13 @@ export async function collectAdsSync(input: {
             .eq("id", job.id);
           failed += 1;
           warnings.push(`${job.country_code} ${job.start_date}..${job.end_date}: ${status.failureReason || "report failed"}`);
+          baseStatus.amazonStatus = "FAILURE";
         }
         // else PENDING/PROCESSING — leave as 'requested' for the next poll.
+        jobStatuses.push(baseStatus);
       } catch (err) {
+        baseStatus.amazonStatus = "POLL_ERROR";
+        jobStatuses.push(baseStatus);
         warnings.push(
           `${job.country_code} ${job.start_date}..${job.end_date}: poll error ${err instanceof Error ? err.message : String(err)}`
         );
@@ -789,6 +916,7 @@ export async function collectAdsSync(input: {
     finalized,
     reports,
     warnings,
+    jobStatuses,
   };
 }
 
@@ -804,100 +932,112 @@ export async function finalizeAdsSync(input: {
   const { supabase, batchId } = input;
   const warnings: string[] = [];
 
+  // Atomic claim — UI poll + cron can both reach finalize; only one wins.
   const { data: jobs, error } = await supabase
     .from("ads_report_jobs")
-    .select("*")
+    .update({ status: "finalizing", updated_at: new Date().toISOString() })
     .eq("batch_id", batchId)
-    .eq("status", "completed");
+    .eq("status", "completed")
+    .select("*");
   if (error) throw error;
   if (!jobs || jobs.length === 0) {
-    return { reports: [], warnings: ["No completed jobs to finalize."] };
+    return { reports: [], warnings: [] };
   }
 
   const accountId = jobs[0].account_id as string;
   const vatRatePct = Number(jobs[0].vat_rate_pct ?? 20);
   const cogsVatReclaimPct = Number(jobs[0].cogs_vat_reclaim_pct ?? 100);
 
-  // Merge all jobs' per-month aggregates into one map.
-  const merged = new Map<string, MonthlySpend>();
-  for (const job of jobs) {
-    const agg = (job.aggregate || {}) as JobAggregate;
-    for (const [key, m] of Object.entries(agg)) {
-      if (!merged.has(key)) {
-        merged.set(key, { start: m.start, end: m.end, spendBySku: {}, blankSkuSpend: 0, totalSpend: 0 });
-      }
-      const target = merged.get(key)!;
-      target.totalSpend += m.totalSpend;
-      target.blankSkuSpend += m.blankSkuSpend;
-      for (const [sku, spend] of Object.entries(m.spendBySku)) {
-        target.spendBySku[sku] = (target.spendBySku[sku] || 0) + spend;
+  try {
+    // Merge all jobs' per-month aggregates into one map.
+    const merged = new Map<string, MonthlySpend>();
+    for (const job of jobs) {
+      const agg = (job.aggregate || {}) as JobAggregate;
+      for (const [key, m] of Object.entries(agg)) {
+        if (!merged.has(key)) {
+          merged.set(key, { start: m.start, end: m.end, spendBySku: {}, blankSkuSpend: 0, totalSpend: 0 });
+        }
+        const target = merged.get(key)!;
+        target.totalSpend += m.totalSpend;
+        target.blankSkuSpend += m.blankSkuSpend;
+        for (const [sku, spend] of Object.entries(m.spendBySku)) {
+          target.spendBySku[sku] = (target.spendBySku[sku] || 0) + spend;
+        }
       }
     }
-  }
 
-  const reports: AdsSyncReportResult[] = [];
-  for (const [, bucket] of merged) {
-    const report = await findOrCreateReport(supabase, accountId, bucket.start, bucket.end);
+    const reports: AdsSyncReportResult[] = [];
+    for (const [, bucket] of merged) {
+      const report = await findOrCreateReport(supabase, accountId, bucket.start, bucket.end);
 
-    const { data: skuRows } = await fetchAllRows<{ sku: string | null }>((from, to) =>
-      supabase
-        .from("report_sku_breakdowns")
-        .select("sku")
-        .eq("report_id", report.id)
-        .order("sku", { ascending: true })
-        .range(from, to)
-    );
-    const matchedSkuSet = new Set<string>((skuRows || []).map((r) => normalizeSku(r.sku)));
+      const { data: skuRows } = await fetchAllRows<{ sku: string | null }>((from, to) =>
+        supabase
+          .from("report_sku_breakdowns")
+          .select("sku")
+          .eq("report_id", report.id)
+          .order("sku", { ascending: true })
+          .range(from, to)
+      );
+      const matchedSkuSet = new Set<string>((skuRows || []).map((r) => normalizeSku(r.sku)));
 
-    const sourceFilename = `amazon-ads-api:${bucket.start}..${bucket.end}`;
-    const { unmatched } = await replaceAdData(
-      supabase,
-      report.id,
-      accountId,
-      bucket,
-      sourceFilename,
-      matchedSkuSet
-    );
-
-    try {
-      await recomputeReportTotals(
+      const sourceFilename = `amazon-ads-api:${bucket.start}..${bucket.end}`;
+      const { unmatched } = await replaceAdData(
         supabase,
         report.id,
         accountId,
-        bucket.start,
-        bucket.end,
-        vatRatePct,
-        cogsVatReclaimPct
+        bucket,
+        sourceFilename,
+        matchedSkuSet
       );
-    } catch (err) {
-      warnings.push(
-        `Report ${bucket.start}..${bucket.end} ads saved but recompute failed: ${err instanceof Error ? err.message : String(err)}`
-      );
+
+      try {
+        await recomputeReportTotals(
+          supabase,
+          report.id,
+          accountId,
+          bucket.start,
+          bucket.end,
+          vatRatePct,
+          cogsVatReclaimPct
+        );
+      } catch (err) {
+        warnings.push(
+          `Report ${bucket.start}..${bucket.end} ads saved but recompute failed: ${formatThrown(err)}`
+        );
+      }
+
+      reports.push({
+        reportId: report.id,
+        periodStart: bucket.start,
+        periodEnd: bucket.end,
+        reportCreated: report.created,
+        skuCount: Object.keys(bucket.spendBySku).length,
+        totalSpendExvat: Number(bucket.totalSpend.toFixed(2)),
+      });
+
+      if (unmatched > 0) {
+        warnings.push(
+          `${bucket.start} → ${bucket.end}: ${unmatched} SKU(s) had ad spend but no matching sale — check SKU mapping.`
+        );
+      }
     }
 
-    reports.push({
-      reportId: report.id,
-      periodStart: bucket.start,
-      periodEnd: bucket.end,
-      reportCreated: report.created,
-      skuCount: Object.keys(bucket.spendBySku).length,
-      totalSpendExvat: Number(bucket.totalSpend.toFixed(2)),
-    });
+    // Mark claimed jobs ingested so it isn't reprocessed.
+    await supabase
+      .from("ads_report_jobs")
+      .update({ status: "ingested", updated_at: new Date().toISOString() })
+      .eq("batch_id", batchId)
+      .eq("status", "finalizing");
 
-    if (unmatched > 0) {
-      warnings.push(
-        `${bucket.start} → ${bucket.end}: ${unmatched} SKU(s) had ad spend but no matching sale — check SKU mapping.`
-      );
-    }
+    await updateAdsSyncStatus(accountId, { ok: true });
+    return { reports, warnings };
+  } catch (err) {
+    // Release claim so the next collect can retry.
+    await supabase
+      .from("ads_report_jobs")
+      .update({ status: "completed", updated_at: new Date().toISOString() })
+      .eq("batch_id", batchId)
+      .eq("status", "finalizing");
+    throw err;
   }
-
-  // Mark all this batch's jobs ingested so it isn't reprocessed.
-  await supabase
-    .from("ads_report_jobs")
-    .update({ status: "ingested", updated_at: new Date().toISOString() })
-    .eq("batch_id", batchId)
-    .eq("status", "completed");
-
-  await updateAdsSyncStatus(accountId, { ok: true });
-  return { reports, warnings };
 }

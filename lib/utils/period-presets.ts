@@ -1,6 +1,18 @@
 import { addDays, todayIsoUtc } from "@/lib/utils/date";
 
-export type PeriodPreset = "today" | "yesterday" | "mtd" | "this_month_forecast" | "last_month" | "custom";
+/**
+ * UI presets are month-on-month. Legacy day/forecast keys remain so stored
+ * Amazon dashboard snapshots and parent-item cards keep resolving.
+ */
+export type PeriodPreset =
+  | "mtd"
+  | "last_month"
+  | "months_ago_2"
+  | "months_ago_3"
+  | "custom"
+  | "today"
+  | "yesterday"
+  | "this_month_forecast";
 
 export type ResolvedPeriod = {
   preset: PeriodPreset;
@@ -34,6 +46,14 @@ function monthEnd(iso: string) {
   return `${y}-${pad(m)}-${pad(last)}`;
 }
 
+function shiftCalendarMonth(iso: string, monthsBack: number) {
+  const { y, m } = utcParts(iso);
+  const idx = y * 12 + (m - 1) - monthsBack;
+  const yy = Math.floor(idx / 12);
+  const mm = (idx % 12) + 1;
+  return `${yy}-${pad(mm)}-01`;
+}
+
 function daysInclusive(from: string, to: string) {
   const a = Date.parse(`${from}T00:00:00Z`);
   const b = Date.parse(`${to}T00:00:00Z`);
@@ -42,22 +62,35 @@ function daysInclusive(from: string, to: string) {
 }
 
 export const PERIOD_PRESET_LABELS: Record<PeriodPreset, string> = {
+  mtd: "Month to date",
+  last_month: "Last month",
+  months_ago_2: "2 months ago",
+  months_ago_3: "3 months ago",
+  custom: "Custom",
   today: "Today",
   yesterday: "Yesterday",
-  mtd: "Month to date",
   this_month_forecast: "This month (forecast)",
-  last_month: "Last month",
-  custom: "Custom",
 };
+
+/** Presets shown in PeriodPresetBar (Saved Reports / Dashboard / New Report). */
+export const UI_PERIOD_PRESETS: PeriodPreset[] = [
+  "mtd",
+  "last_month",
+  "months_ago_2",
+  "months_ago_3",
+  "custom",
+];
 
 export function parsePeriodPreset(value: string | null | undefined): PeriodPreset {
   if (
+    value === "mtd" ||
+    value === "last_month" ||
+    value === "months_ago_2" ||
+    value === "months_ago_3" ||
+    value === "custom" ||
     value === "today" ||
     value === "yesterday" ||
-    value === "mtd" ||
-    value === "this_month_forecast" ||
-    value === "last_month" ||
-    value === "custom"
+    value === "this_month_forecast"
   ) {
     return value;
   }
@@ -85,10 +118,19 @@ export function resolvePeriod(input: {
     return { preset, from: y, to: y, days: 1 };
   }
   if (preset === "last_month") {
-    const { y, m } = utcParts(today);
-    const prev = m === 1 ? { y: y - 1, m: 12 } : { y, m: m - 1 };
-    const from = `${prev.y}-${pad(prev.m)}-01`;
-    return { preset, from, to: monthEnd(from), days: daysInclusive(from, monthEnd(from)) };
+    const from = shiftCalendarMonth(today, 1);
+    const to = monthEnd(from);
+    return { preset, from, to, days: daysInclusive(from, to) };
+  }
+  if (preset === "months_ago_2") {
+    const from = shiftCalendarMonth(today, 2);
+    const to = monthEnd(from);
+    return { preset, from, to, days: daysInclusive(from, to) };
+  }
+  if (preset === "months_ago_3") {
+    const from = shiftCalendarMonth(today, 3);
+    const to = monthEnd(from);
+    return { preset, from, to, days: daysInclusive(from, to) };
   }
   if (preset === "this_month_forecast") {
     const from = monthStart(today);

@@ -3,6 +3,7 @@
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useTransition } from "react";
 import PeriodPresetBar from "@/components/ui/period-preset-bar";
+import { startPortalBusy } from "@/components/ui/navigation-busy";
 import { parsePeriodPreset, resolvePeriod, type PeriodPreset } from "@/lib/utils/period-presets";
 
 export default function DashboardFilters() {
@@ -35,6 +36,7 @@ export default function DashboardFilters() {
     const plat = next.platform ?? platform;
     if (plat && plat !== "all") params.set("platform", plat);
     else params.delete("platform");
+    startPortalBusy("Loading…");
     startTransition(() => {
       router.replace(`${pathname}?${params.toString()}`);
     });

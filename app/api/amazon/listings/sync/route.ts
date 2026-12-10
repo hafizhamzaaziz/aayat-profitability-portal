@@ -37,9 +37,12 @@ export async function POST(request: NextRequest) {
       supabase: createAdminClient(),
       accountId,
       marketplaceIds: Array.isArray(body.marketplaceIds) ? body.marketplaceIds.map(String) : undefined,
-      budgetMs: 240_000,
+      // One marketplace per request. Hobby hard-stops ~60s; leave headroom for
+      // batched SKU mapping after the report downloads.
+      maxMarketplaces: 1,
+      budgetMs: 45_000,
     });
-    return Response.json(result, { status: result.ok ? 200 : 502 });
+    return Response.json(result, { status: result.ok || result.pending ? 200 : 502 });
   } catch (err) {
     const message = err instanceof SpApiError ? `SP-API ${err.status}: ${err.message}` : err instanceof Error ? err.message : String(err);
     return Response.json({ ok: false, error: message }, { status: 502 });

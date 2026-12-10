@@ -24,7 +24,7 @@ export default function PrivacyPolicyPage() {
             <p>
               This Privacy Policy explains how Aayat Consulting Ltd (&ldquo;we&rdquo;, &ldquo;us&rdquo;, &ldquo;our&rdquo;)
               collects, uses, stores and protects personal data in connection with the operation of our e-commerce shops
-              and our internal profitability-reporting tool, the Aayat Profitability Portal (&ldquo;the Portal&rdquo;). We
+              and our internal profitability-reporting tool, Daybook (&ldquo;the Portal&rdquo;). We
               are committed to protecting personal data and handling it in accordance with the UK GDPR and the Data
               Protection Act 2018.
             </p>

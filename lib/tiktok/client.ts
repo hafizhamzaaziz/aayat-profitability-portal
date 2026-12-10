@@ -81,7 +81,14 @@ export class TiktokShopClient {
       timestamp: Math.floor(Date.now() / 1000),
       ...(init.query || {}),
     };
-    if (withCipher && this.shopCipher) query.shop_cipher = this.shopCipher;
+    if (withCipher) {
+      if (!this.shopCipher) {
+        throw new Error(
+          "TikTok shop_cipher is missing for this connection. Reconnect TikTok Shop in Settings."
+        );
+      }
+      query.shop_cipher = this.shopCipher;
+    }
 
     const bodyStr = init.body !== undefined ? JSON.stringify(init.body) : undefined;
     const sign = signTiktokRequest({
@@ -131,12 +138,26 @@ export class TiktokShopClient {
    * including each shop's `cipher`.
    */
   async getAuthorizedShops(): Promise<TiktokAuthorizedShop[]> {
-    const data = await this.request<{ shops: TiktokAuthorizedShop[] }>(
+    const data = await this.request<{ shops?: Array<Record<string, unknown>> }>(
       "GET",
       "/authorization/202309/shops",
       { withShopCipher: false }
     );
-    return data?.shops || [];
+    // TikTok has used both `cipher` and `shop_cipher` in shop payloads over time.
+    const shops: TiktokAuthorizedShop[] = [];
+    for (const raw of data?.shops || []) {
+      const cipher = String(raw.cipher || raw.shop_cipher || "").trim();
+      if (!cipher) continue;
+      shops.push({
+        id: String(raw.id || raw.shop_id || ""),
+        name: String(raw.name || raw.shop_name || ""),
+        region: String(raw.region || raw.shop_region || ""),
+        seller_type: raw.seller_type ? String(raw.seller_type) : undefined,
+        cipher,
+        code: raw.code ? String(raw.code) : undefined,
+      });
+    }
+    return shops;
   }
 
   /**
@@ -174,6 +195,80 @@ export class TiktokShopClient {
       totalCount: typeof data?.total_count === "number" ? data.total_count : null,
     };
   }
+
+  /**
+   * List daily settlement statements generated in [statementTimeGe, statementTimeLt).
+   * Requires seller.finance.info. sort_field must be statement_time.
+   */
+  async getStatements(input: {
+    statementTimeGe: number;
+    statementTimeLt: number;
+    pageSize?: number;
+    pageToken?: string;
+    paymentStatus?: string;
+  }): Promise<{
+    statements: TiktokStatement[];
+    nextPageToken: string | null;
+    totalCount: number | null;
+  }> {
+    const pageSize = input.pageSize ?? 100;
+    const query: Record<string, string | number | undefined> = {
+      page_size: pageSize,
+      sort_field: "statement_time",
+      sort_order: "ASC",
+      statement_time_ge: input.statementTimeGe,
+      statement_time_lt: input.statementTimeLt,
+    };
+    if (input.pageToken) query.page_token = input.pageToken;
+    if (input.paymentStatus) query.payment_status = input.paymentStatus;
+
+    const data = await this.request<{
+      statements?: TiktokStatement[];
+      next_page_token?: string;
+      total_count?: number;
+    }>("GET", "/finance/202309/statements", { query });
+
+    return {
+      statements: data?.statements || [],
+      nextPageToken: data?.next_page_token || null,
+      totalCount: typeof data?.total_count === "number" ? data.total_count : null,
+    };
+  }
+
+  /**
+   * Statement line items (orders / adjustments / reserves) for one statement.
+   * Uses Finance v202501 (v202309 statement-transactions endpoints retired 2025-07-01).
+   */
+  async getStatementTransactions(input: {
+    statementId: string;
+    pageSize?: number;
+    pageToken?: string;
+  }): Promise<{
+    transactions: TiktokStatementTransaction[];
+    nextPageToken: string | null;
+    totalCount: number | null;
+  }> {
+    const statementId = encodeURIComponent(input.statementId);
+    const pageSize = input.pageSize ?? 100;
+    const query: Record<string, string | number | undefined> = {
+      page_size: pageSize,
+      sort_field: "order_create_time",
+      sort_order: "ASC",
+    };
+    if (input.pageToken) query.page_token = input.pageToken;
+
+    const data = await this.request<{
+      transactions?: TiktokStatementTransaction[];
+      next_page_token?: string;
+      total_count?: number;
+    }>("GET", `/finance/202501/statements/${statementId}/statement_transactions`, { query });
+
+    return {
+      transactions: data?.transactions || [],
+      nextPageToken: data?.next_page_token || null,
+      totalCount: typeof data?.total_count === "number" ? data.total_count : null,
+    };
+  }
 }
 
 /**
@@ -207,4 +302,38 @@ export type TiktokRawLineItem = {
   display_status?: string;
   // Refund/return signal on the line, when present.
   is_gift?: boolean;
+};
+
+/** Daily settlement statement from GET /finance/202309/statements. */
+export type TiktokStatement = {
+  id: string;
+  statement_time?: number;
+  settlement_amount?: string;
+  currency?: string;
+  payment_status?: string;
+  payment_id?: string;
+  net_sales_amount?: string;
+  fee_amount?: string;
+  shipping_cost_amount?: string;
+  adjustment_amount?: string;
+};
+
+/**
+ * One statement transaction from GET /finance/202501/statements/{id}/statement_transactions.
+ * Amounts are usually signed strings (fees/shipping negative = seller cost).
+ */
+export type TiktokStatementTransaction = {
+  id?: string;
+  type?: string;
+  order_id?: string;
+  order_create_time?: number;
+  adjustment_id?: string;
+  adjustment_order_id?: string;
+  associated_order_id?: string;
+  currency?: string;
+  settlement_amount?: string;
+  revenue_amount?: string;
+  fee_tax_amount?: string;
+  shipping_cost_amount?: string;
+  adjustment_amount?: string;
 };

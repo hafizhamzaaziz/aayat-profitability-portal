@@ -205,6 +205,8 @@ export type PackProfileInput = {
   dimensionUnit: "mm" | "cm" | "in";
   boxWeight?: number | null;
   weightUnit: "kg" | "lb";
+  /** When set, replace which SKUs are linked to this carton (other cartons on those SKUs stay). */
+  mappingIds?: string[] | null;
 };
 
 export async function upsertPackProfile(accountId: string, input: PackProfileInput): Promise<ActionResult<{ id: string }>> {
@@ -230,19 +232,267 @@ export async function upsertPackProfile(accountId: string, input: PackProfileInp
     : s.ctx.supabase.from("pack_profiles").insert(payload).select("id").single();
   const { data, error } = await query;
   if (error) return fail(error);
+  const profileId = String(data.id);
+  if (input.mappingIds) {
+    const wanted = Array.from(new Set(input.mappingIds.map((id) => String(id || "").trim()).filter(Boolean)));
+    const sync = await syncPackProfileSkuLinks(s.ctx, profileId, wanted);
+    if (!sync.ok) return sync;
+  }
   revalidateInventory();
-  return { ok: true, data: { id: String(data.id) } };
+  return { ok: true, data: { id: profileId } };
 }
 
-export async function deletePackProfile(accountId: string, profileId: string): Promise<ActionResult> {
+/**
+ * Replace which SKUs are linked to this carton. Other carton links on those
+ * SKUs are left alone (many-to-many). Default carton is adjusted only when
+ * needed (new link with no default, or removed link that was the default).
+ */
+async function syncPackProfileSkuLinks(
+  ctx: Ctx,
+  profileId: string,
+  wantedMappingIds: string[]
+): Promise<ActionResult> {
+  const { resolveStockHostMappingId } = await import("@/lib/inventory/merge-channel-shadows");
+  const resolvedIds: string[] = [];
+  for (const id of wantedMappingIds) {
+    resolvedIds.push(await resolveStockHostMappingId(ctx.supabase, ctx.accountId, id));
+  }
+  const wanted = new Set(resolvedIds);
+  const { data: existing, error: existingError } = await ctx.supabase
+    .from("sku_pack_profiles")
+    .select("sku_mapping_id")
+    .eq("account_id", ctx.accountId)
+    .eq("pack_profile_id", profileId);
+  if (existingError) return fail(existingError);
+  const current = new Set((existing || []).map((r) => String(r.sku_mapping_id)));
+  const toAdd = [...wanted].filter((id) => !current.has(id));
+  const toRemove = [...current].filter((id) => !wanted.has(id));
+
+  if (toRemove.length) {
+    const { error } = await ctx.supabase
+      .from("sku_pack_profiles")
+      .delete()
+      .eq("account_id", ctx.accountId)
+      .eq("pack_profile_id", profileId)
+      .in("sku_mapping_id", toRemove);
+    if (error) return fail(error);
+  }
+
+  if (toAdd.length) {
+    const { error } = await ctx.supabase.from("sku_pack_profiles").upsert(
+      toAdd.map((sku_mapping_id) => ({
+        account_id: ctx.accountId,
+        sku_mapping_id,
+        pack_profile_id: profileId,
+      })),
+      { onConflict: "sku_mapping_id,pack_profile_id", ignoreDuplicates: true }
+    );
+    if (error) return fail(error);
+  }
+
+  // Preferred carton is optional, but when a SKU ends with exactly one linked
+  // carton, that carton becomes the autofill preferred automatically.
+  const touched = [...new Set([...toAdd, ...toRemove])];
+  for (const mappingId of touched) {
+    const synced = await syncSkuPreferredPack(ctx, mappingId);
+    if (!synced.ok) return synced;
+  }
+
+  return { ok: true };
+}
+
+/** If the SKU has exactly one carton link and no preferred, set it; clear preferred if it was unlinked. */
+async function syncSkuPreferredPack(ctx: Ctx, mappingId: string): Promise<ActionResult> {
+  const { data: links, error } = await ctx.supabase
+    .from("sku_pack_profiles")
+    .select("pack_profile_id")
+    .eq("account_id", ctx.accountId)
+    .eq("sku_mapping_id", mappingId);
+  if (error) return fail(error);
+  const packIds = (links || []).map((r) => String(r.pack_profile_id));
+  const { data: mapping, error: mapErr } = await ctx.supabase
+    .from("sku_mappings")
+    .select("default_pack_profile_id")
+    .eq("account_id", ctx.accountId)
+    .eq("id", mappingId)
+    .maybeSingle();
+  if (mapErr) return fail(mapErr);
+  const current = mapping?.default_pack_profile_id ? String(mapping.default_pack_profile_id) : null;
+  let next = current && packIds.includes(current) ? current : null;
+  if (!next && packIds.length === 1) next = packIds[0];
+  if (next === current) return { ok: true };
+  const { error: updErr } = await ctx.supabase
+    .from("sku_mappings")
+    .update({ default_pack_profile_id: next, updated_at: new Date().toISOString() })
+    .eq("account_id", ctx.accountId)
+    .eq("id", mappingId);
+  if (updErr) return fail(updErr);
+  return { ok: true };
+}
+
+/** Ensure a SKU↔carton link exists (does not remove other cartons). */
+async function ensureSkuPackLink(ctx: Ctx, mappingId: string, packProfileId: string): Promise<ActionResult> {
+  const { error } = await ctx.supabase.from("sku_pack_profiles").upsert(
+    {
+      account_id: ctx.accountId,
+      sku_mapping_id: mappingId,
+      pack_profile_id: packProfileId,
+    },
+    { onConflict: "sku_mapping_id,pack_profile_id", ignoreDuplicates: true }
+  );
+  if (error) return fail(error);
+  return syncSkuPreferredPack(ctx, mappingId);
+}
+
+/** Bulk create/update carton profiles and optional SKU links from CSV rows. */
+export async function bulkUpsertPackProfiles(
+  accountId: string,
+  rows: Array<{
+    profileName: string;
+    unitsPerBox: number;
+    boxLength?: number;
+    boxWidth?: number;
+    boxHeight?: number;
+    dimensionUnit?: "mm" | "cm" | "in";
+    boxWeight?: number | null;
+    weightUnit?: "kg" | "lb";
+    amazonSku?: string | null;
+  }>
+): Promise<ActionResult<{ profiles: number; linked: number }>> {
   const s = await staff(accountId);
   if (!s.ok) return s;
-  // Unlink first so FK "set null" semantics are explicit.
-  await s.ctx.supabase.from("sku_mappings").update({ default_pack_profile_id: null }).eq("account_id", s.ctx.accountId).eq("default_pack_profile_id", profileId);
-  const { error } = await s.ctx.supabase.from("pack_profiles").delete().eq("id", profileId).eq("account_id", s.ctx.accountId);
+  const { data: existing } = await s.ctx.supabase
+    .from("pack_profiles")
+    .select("id, profile_name, units_per_box, box_length, box_width, box_height, dimension_unit, box_weight, weight_unit")
+    .eq("account_id", s.ctx.accountId);
+  const byName = new Map(
+    (existing || []).map((p) => [String(p.profile_name).trim().toLowerCase(), p as Record<string, unknown>])
+  );
+  const { data: mappings } = await s.ctx.supabase
+    .from("sku_mappings")
+    .select("id, amazon_sku, temu_sku_id, tiktok_seller_sku")
+    .eq("account_id", s.ctx.accountId);
+  const skuIndex = new Map<string, string>();
+  for (const m of mappings || []) {
+    for (const key of [m.amazon_sku, m.temu_sku_id, m.tiktok_seller_sku]) {
+      const norm = String(key || "").trim().toUpperCase();
+      if (norm && !skuIndex.has(norm)) skuIndex.set(norm, String(m.id));
+    }
+  }
+
+  const touchedProfiles = new Set<string>();
+  const linksByProfile = new Map<string, string[]>();
+  for (const row of rows) {
+    const name = str(row.profileName);
+    if (!name || int(row.unitsPerBox) <= 0) continue;
+    const key = name.toLowerCase();
+    const prior = byName.get(key);
+    const res = await upsertPackProfile(accountId, {
+      id: prior ? String(prior.id) : null,
+      profileName: name,
+      unitsPerBox: int(row.unitsPerBox, 1),
+      boxLength: row.boxLength != null ? Math.max(0, dec(row.boxLength)) : Math.max(0, dec(prior?.box_length)),
+      boxWidth: row.boxWidth != null ? Math.max(0, dec(row.boxWidth)) : Math.max(0, dec(prior?.box_width)),
+      boxHeight: row.boxHeight != null ? Math.max(0, dec(row.boxHeight)) : Math.max(0, dec(prior?.box_height)),
+      dimensionUnit: row.dimensionUnit || ((prior?.dimension_unit as "mm" | "cm" | "in") || "cm"),
+      boxWeight: row.boxWeight !== undefined ? row.boxWeight : (prior?.box_weight as number | null) ?? null,
+      weightUnit: row.weightUnit || ((prior?.weight_unit as "kg" | "lb") || "kg"),
+    });
+    if (!res.ok || !res.data) continue;
+    const id = res.data.id;
+    touchedProfiles.add(id);
+    byName.set(key, { ...(prior || {}), id, profile_name: name, units_per_box: row.unitsPerBox });
+    const sku = str(row.amazonSku);
+    if (sku) {
+      const mappingId = skuIndex.get(sku.toUpperCase());
+      if (mappingId) {
+        const list = linksByProfile.get(id) || [];
+        if (!list.includes(mappingId)) list.push(mappingId);
+        linksByProfile.set(id, list);
+      }
+    }
+  }
+
+  let linked = 0;
+  for (const [profileId, mappingIds] of linksByProfile) {
+    const rows = mappingIds.map((sku_mapping_id) => ({
+      account_id: s.ctx.accountId,
+      sku_mapping_id,
+      pack_profile_id: profileId,
+    }));
+    const { error } = await s.ctx.supabase
+      .from("sku_pack_profiles")
+      .upsert(rows, { onConflict: "sku_mapping_id,pack_profile_id", ignoreDuplicates: true });
+    if (error) return fail(error);
+    await s.ctx.supabase
+      .from("sku_mappings")
+      .update({ default_pack_profile_id: profileId, updated_at: new Date().toISOString() })
+      .eq("account_id", s.ctx.accountId)
+      .in("id", mappingIds)
+      .is("default_pack_profile_id", null);
+    linked += mappingIds.length;
+  }
+  revalidateInventory();
+  return { ok: true, data: { profiles: touchedProfiles.size, linked } };
+}
+
+export async function deletePackProfile(
+  accountId: string,
+  profileId: string
+): Promise<ActionResult<{ deleted: number }>> {
+  return deletePackProfiles(accountId, [profileId]);
+}
+
+/**
+ * Permanently merge Temu/TikTok shadow sku_mappings into their Amazon host
+ * (sales, pack links, channel ids), then delete the duplicates.
+ */
+export async function cleanupShadowPackLinks(
+  accountId: string
+): Promise<
+  ActionResult<{
+    shadows: number;
+    salesMoved: number;
+    salesMerged: number;
+    levelsRemoved: number;
+    packLinksMigrated: number;
+    deleted: number;
+  }>
+> {
+  const s = await staff(accountId);
+  if (!s.ok) return s;
+  try {
+    const { mergeChannelShadows } = await import("@/lib/inventory/merge-channel-shadows");
+    const data = await mergeChannelShadows(s.ctx.supabase, s.ctx.accountId);
+    revalidateInventory();
+    return { ok: true, data };
+  } catch (err) {
+    return fail(err instanceof Error ? err : new Error(String(err)));
+  }
+}
+
+export async function deletePackProfiles(
+  accountId: string,
+  profileIds: string[]
+): Promise<ActionResult<{ deleted: number }>> {
+  const s = await staff(accountId);
+  if (!s.ok) return s;
+  const ids = [...new Set(profileIds.map((id) => String(id || "").trim()).filter(Boolean))];
+  if (!ids.length) return { ok: true, data: { deleted: 0 } };
+  // Clear defaults that pointed here; join rows cascade-delete with the profile.
+  await s.ctx.supabase
+    .from("sku_mappings")
+    .update({ default_pack_profile_id: null, updated_at: new Date().toISOString() })
+    .eq("account_id", s.ctx.accountId)
+    .in("default_pack_profile_id", ids);
+  const { error, count } = await s.ctx.supabase
+    .from("pack_profiles")
+    .delete({ count: "exact" })
+    .eq("account_id", s.ctx.accountId)
+    .in("id", ids);
   if (error) return fail(error);
   revalidateInventory();
-  return { ok: true };
+  return { ok: true, data: { deleted: count ?? ids.length } };
 }
 
 export type SkuPlanningInput = {
@@ -267,6 +517,12 @@ export async function updateSkuPlanning(accountId: string, mappingId: string, in
   if ("isPlanned" in input) payload.is_planned = input.isPlanned !== false;
   const { error } = await s.ctx.supabase.from("sku_mappings").update(payload).eq("id", mappingId).eq("account_id", s.ctx.accountId);
   if (error) return fail(error);
+  // Choosing a default carton also registers it as an allowed carton for the SKU.
+  const packId = str(input.defaultPackProfileId);
+  if ("defaultPackProfileId" in input && packId) {
+    const link = await ensureSkuPackLink(s.ctx, mappingId, packId);
+    if (!link.ok) return link;
+  }
   revalidateInventory();
   return { ok: true };
 }
@@ -289,7 +545,15 @@ export async function bulkUpdateSkuPlanning(
 // Stock takes and adjustments
 // ---------------------------------------------------------------------------
 
-export type StockTakeEntry = { mappingId: string; fbaUnits: number; warehouseUnits: number };
+export type StockTakeCartonLot = { packProfileId: string | null; units: number };
+
+export type StockTakeEntry = {
+  mappingId: string;
+  fbaUnits: number;
+  warehouseUnits: number;
+  /** When set, 3PL is stored per carton and warehouseUnits is their sum. */
+  warehouseByCarton?: StockTakeCartonLot[];
+};
 
 export async function recordStockTake(
   accountId: string,
@@ -300,24 +564,44 @@ export async function recordStockTake(
   const date = isoDate(input.date) || todayIsoUtc();
   const reason = str(input.notes);
   if (!reason) return { ok: false, error: "Add a reason for this stock take." };
-  const built = input.entries
-    .filter((e) => e.mappingId)
-    .map((e) => ({
+  const { resolveStockHostMappingId } = await import("@/lib/inventory/merge-channel-shadows");
+  const built: Array<{
+    account_id: string;
+    sku_mapping_id: string;
+    level_date: string;
+    amazon_units: number;
+    warehouse_units: number;
+    source: string;
+    notes: string;
+    updated_by: string;
+    updated_at: string;
+    lots: StockTakeCartonLot[] | null;
+  }> = [];
+  for (const e of input.entries) {
+    if (!e.mappingId) continue;
+    const mappingId = await resolveStockHostMappingId(s.ctx.supabase, s.ctx.accountId, e.mappingId);
+    const lots = normalizeCartonLots(e.warehouseByCarton);
+    const warehouseUnits = lots ? lots.reduce((sum, lot) => sum + lot.units, 0) : Math.max(0, int(e.warehouseUnits));
+    built.push({
       account_id: s.ctx.accountId,
-      sku_mapping_id: e.mappingId,
+      sku_mapping_id: mappingId,
       level_date: date,
       amazon_units: Math.max(0, int(e.fbaUnits)),
-      warehouse_units: Math.max(0, int(e.warehouseUnits)),
+      warehouse_units: warehouseUnits,
       source: "manual",
       notes: reason,
       updated_by: s.ctx.userId,
       updated_at: new Date().toISOString(),
-    }));
+      lots,
+    });
+  }
   const byProduct = new Map<string, (typeof built)[number]>();
   const conflictIds = new Set<string>();
   for (const row of built) {
     const prev = byProduct.get(row.sku_mapping_id);
-    if (prev && (prev.amazon_units !== row.amazon_units || prev.warehouse_units !== row.warehouse_units)) conflictIds.add(row.sku_mapping_id);
+    if (prev && (prev.amazon_units !== row.amazon_units || prev.warehouse_units !== row.warehouse_units || cartonLotsDiffer(prev.lots, row.lots))) {
+      conflictIds.add(row.sku_mapping_id);
+    }
     byProduct.set(row.sku_mapping_id, row);
   }
   if (conflictIds.size > 0) {
@@ -328,10 +612,110 @@ export async function recordStockTake(
   }
   const rows = [...byProduct.values()];
   if (rows.length === 0) return { ok: false, error: "Nothing to save." };
-  const { error } = await s.ctx.supabase.from("inventory_levels").upsert(rows, { onConflict: "account_id,sku_mapping_id,level_date" });
+  const { error } = await s.ctx.supabase.from("inventory_levels").upsert(
+    rows.map((row) => ({
+      account_id: row.account_id,
+      sku_mapping_id: row.sku_mapping_id,
+      level_date: row.level_date,
+      amazon_units: row.amazon_units,
+      warehouse_units: row.warehouse_units,
+      source: row.source,
+      notes: row.notes,
+      updated_by: row.updated_by,
+      updated_at: row.updated_at,
+    })),
+    { onConflict: "account_id,sku_mapping_id,level_date" }
+  );
   if (error) return fail(error);
+
+  const needsDefault = rows.filter((row) => !row.lots).map((row) => row.sku_mapping_id);
+  const preferredBySku = new Map<string, string | null>();
+  if (needsDefault.length) {
+    const { data: prefs, error: prefError } = await s.ctx.supabase
+      .from("sku_mappings")
+      .select("id, default_pack_profile_id")
+      .eq("account_id", s.ctx.accountId)
+      .in("id", needsDefault);
+    if (prefError) return fail(prefError);
+    for (const pref of prefs || []) preferredBySku.set(String(pref.id), pref.default_pack_profile_id ? String(pref.default_pack_profile_id) : null);
+  }
+
+  for (const row of rows) {
+    const lots = row.lots || [{ packProfileId: preferredBySku.get(row.sku_mapping_id) || null, units: row.warehouse_units }];
+    const replaced = await replaceCartonLots(s.ctx, row.sku_mapping_id, date, lots);
+    if (!replaced.ok) return replaced;
+  }
+
   revalidateInventory();
   return { ok: true, data: { saved: rows.length } };
+}
+
+function normalizeCartonLots(lots: StockTakeCartonLot[] | undefined): StockTakeCartonLot[] | null {
+  if (!lots || lots.length === 0) return null;
+  const byId = new Map<string, number>();
+  for (const lot of lots) {
+    const key = lot.packProfileId || "";
+    byId.set(key, (byId.get(key) || 0) + Math.max(0, int(lot.units)));
+  }
+  return [...byId.entries()].map(([key, units]) => ({ packProfileId: key || null, units }));
+}
+
+function cartonLotsDiffer(a: StockTakeCartonLot[] | null, b: StockTakeCartonLot[] | null) {
+  const left = JSON.stringify(a || null);
+  const right = JSON.stringify(b || null);
+  return left !== right;
+}
+
+/** Replace carton lots for one stock-take date. Adds missing SKU↔carton links; never removes existing ones. */
+async function replaceCartonLots(
+  ctx: Ctx,
+  mappingId: string,
+  levelDate: string,
+  lots: StockTakeCartonLot[]
+): Promise<ActionResult> {
+  const missingCartonTable = (message: string) =>
+    /inventory_level_cartons|schema cache/i.test(message)
+      ? ({
+          ok: false as const,
+          error:
+            "Carton splits need a one-time database update before they can be saved. The SKU totals for this stock take were saved; the per-carton split was not.",
+        } satisfies ActionResult)
+      : null;
+
+  const { error: delError } = await ctx.supabase
+    .from("inventory_level_cartons")
+    .delete()
+    .eq("account_id", ctx.accountId)
+    .eq("sku_mapping_id", mappingId)
+    .eq("level_date", levelDate);
+  if (delError) {
+    const missing = missingCartonTable(delError.message);
+    if (missing) return missing;
+    return fail(delError);
+  }
+  const rows = lots
+    .filter((lot) => lot.units > 0 || lot.packProfileId)
+    .map((lot) => ({
+      account_id: ctx.accountId,
+      sku_mapping_id: mappingId,
+      pack_profile_id: lot.packProfileId,
+      level_date: levelDate,
+      warehouse_units: Math.max(0, lot.units),
+    }));
+  if (rows.length) {
+    const { error } = await ctx.supabase.from("inventory_level_cartons").insert(rows);
+    if (error) {
+      const missing = missingCartonTable(error.message);
+      if (missing) return missing;
+      return fail(error);
+    }
+  }
+  for (const lot of lots) {
+    if (!lot.packProfileId) continue;
+    const linked = await ensureSkuPackLink(ctx, mappingId, lot.packProfileId);
+    if (!linked.ok) return linked;
+  }
+  return { ok: true };
 }
 
 export type AdjustmentType = "customer_return" | "b2b_outbound" | "damaged" | "adjustment";
@@ -356,9 +740,11 @@ export async function recordAdjustment(
   let delta = Math.abs(units);
   if (input.type === "b2b_outbound" || input.type === "damaged") delta = -delta;
   if (input.type === "adjustment") delta = units; // signed as entered
+  const { resolveStockHostMappingId } = await import("@/lib/inventory/merge-channel-shadows");
+  const mappingId = await resolveStockHostMappingId(s.ctx.supabase, s.ctx.accountId, input.mappingId);
   const { error } = await s.ctx.supabase.from("inventory_movements").insert({
     account_id: s.ctx.accountId,
-    sku_mapping_id: input.mappingId,
+    sku_mapping_id: mappingId,
     movement_date: isoDate(input.date) || todayIsoUtc(),
     movement_type: input.type,
     units_delta: delta,
@@ -596,7 +982,7 @@ export async function receivePurchaseOrder(
   if (po.status === "cancelled") return { ok: false, error: "This PO is cancelled." };
   const { data: items } = await s.ctx.supabase
     .from("purchase_order_items")
-    .select("id, sku_mapping_id, ordered_units, received_units")
+    .select("id, sku_mapping_id, ordered_units, received_units, pack_profile_id")
     .eq("purchase_order_id", input.poId);
   const itemById = new Map((items || []).map((i) => [String(i.id), i]));
   const date = isoDate(input.date) || todayIsoUtc();
@@ -618,6 +1004,7 @@ export async function receivePurchaseOrder(
         units_delta: units,
         location: "warehouse",
         warehouse_id: warehouseId,
+        pack_profile_id: item.pack_profile_id || null,
         reference_type: "purchase_order",
         reference_id: input.poId,
         notes: str(input.notes),
@@ -833,7 +1220,7 @@ export async function shipFbaShipment(
     .maybeSingle();
   if (!sh) return { ok: false, error: "Shipment not found." };
   if (sh.status !== "draft") return { ok: false, error: "This shipment has already been shipped." };
-  const { data: items } = await s.ctx.supabase.from("fba_shipment_items").select("id, sku_mapping_id, planned_units").eq("fba_shipment_id", input.shipmentId);
+  const { data: items } = await s.ctx.supabase.from("fba_shipment_items").select("id, sku_mapping_id, planned_units, pack_profile_id").eq("fba_shipment_id", input.shipmentId);
   const date = isoDate(input.shipDate) || todayIsoUtc();
   let total = 0;
   for (const item of items || []) {
@@ -851,6 +1238,7 @@ export async function shipFbaShipment(
       units_delta: -sent,
       location: "warehouse",
       warehouse_id: sh.source_warehouse_id,
+      pack_profile_id: item.pack_profile_id || null,
       reference_type: "fba_shipment",
       reference_id: input.shipmentId,
       created_by: s.ctx.userId,
@@ -928,7 +1316,7 @@ export async function cancelFbaShipment(accountId: string, shipmentId: string): 
   if (!sh) return { ok: false, error: "Shipment not found." };
   if (sh.status !== "draft") {
     // Shipped stock comes back to the warehouse.
-    const { data: items } = await s.ctx.supabase.from("fba_shipment_items").select("id, sku_mapping_id, sent_units, received_units").eq("fba_shipment_id", shipmentId);
+    const { data: items } = await s.ctx.supabase.from("fba_shipment_items").select("id, sku_mapping_id, sent_units, received_units, pack_profile_id").eq("fba_shipment_id", shipmentId);
     for (const item of items || []) {
       const back = int(item.sent_units) - int(item.received_units);
       if (back <= 0) continue;
@@ -939,6 +1327,7 @@ export async function cancelFbaShipment(accountId: string, shipmentId: string): 
         movement_type: "adjustment",
         units_delta: back,
         location: "warehouse",
+        pack_profile_id: item.pack_profile_id || null,
         reference_type: "fba_shipment",
         reference_id: shipmentId,
         notes: "Shipment cancelled — units returned to warehouse",
@@ -987,14 +1376,16 @@ export type DailySaleInput = {
 export async function saveDailySales(accountId: string, rows: DailySaleInput[]): Promise<ActionResult<{ saved: number }>> {
   const s = await staff(accountId);
   if (!s.ok) return s;
+  const { resolveStockHostMappingId } = await import("@/lib/inventory/merge-channel-shadows");
   let saved = 0;
   for (const r of rows) {
     if (!r.mappingId || !isoDate(r.saleDate)) continue;
     const platform = ["amazon", "temu", "tiktok"].includes(r.platform) ? r.platform : "amazon";
     const channel = platform === "amazon" ? (r.channel === "fba" ? "fba" : "fbm") : null;
+    const mappingId = await resolveStockHostMappingId(s.ctx.supabase, s.ctx.accountId, r.mappingId);
     const payload = {
       account_id: s.ctx.accountId,
-      sku_mapping_id: r.mappingId,
+      sku_mapping_id: mappingId,
       sale_date: r.saleDate,
       platform,
       channel,

@@ -267,24 +267,49 @@ export function SkuPicker({ options, value, onChange, placeholder = "Search SKU 
   );
 }
 
-export function Modal({ title, onClose, children, wide }: { title: ReactNode; onClose: () => void; children: ReactNode; wide?: boolean }) {
+export function Modal({
+  title,
+  onClose,
+  children,
+  wide,
+  dirty = false,
+}: {
+  title: ReactNode;
+  onClose: () => void;
+  children: ReactNode;
+  wide?: boolean;
+  /** When true, outside click / Escape / Close ask before discarding. */
+  dirty?: boolean;
+}) {
   const [mounted, setMounted] = useState(false);
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+
+  const requestClose = () => {
+    if (dirtyRef.current) {
+      const ok = window.confirm("You have unsaved changes. Discard them?");
+      if (!ok) return;
+    }
+    onClose();
+  };
+
   useEffect(() => {
     setMounted(true);
     const previous = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") requestClose();
     };
     document.addEventListener("keydown", onKey);
     return () => {
       document.body.style.overflow = previous;
       document.removeEventListener("keydown", onKey);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [onClose]);
   if (!mounted) return null;
   return createPortal(
-    <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-900/50 p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-900/50 p-4" onClick={requestClose}>
       <div
         role="dialog"
         aria-modal="true"
@@ -293,7 +318,7 @@ export function Modal({ title, onClose, children, wide }: { title: ReactNode; on
       >
         <header className="flex items-center justify-between border-b border-slate-100 px-5 py-3">
           <h3 className="text-sm font-semibold text-slate-900">{title}</h3>
-          <button type="button" onClick={onClose} className="rounded-md px-2 py-1 text-sm text-slate-500 hover:bg-slate-100">Close</button>
+          <button type="button" onClick={requestClose} className="rounded-md px-2 py-1 text-sm text-slate-500 hover:bg-slate-100">Close</button>
         </header>
         <div className="overflow-y-auto p-5">{children}</div>
       </div>

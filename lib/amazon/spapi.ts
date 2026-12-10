@@ -207,6 +207,7 @@ export class SpApiClient {
         AmazonOrderId: string;
         PurchaseDate: string;
         OrderStatus: string;
+        MarketplaceId?: string;
         /** AFN = Fulfilled by Amazon (FBA), MFN = merchant fulfilled (FBM). */
         FulfillmentChannel?: "AFN" | "MFN" | string;
       }>;
@@ -227,16 +228,23 @@ export class SpApiClient {
 
   /**
    * GET /orders/v0/orders/{orderId}/orderItems
-   * Per-SKU quantities for inventory velocity by PurchaseDate.
+   * Per-SKU quantities (inventory) and ItemPrice (Deferred sales estimates).
    */
   async getOrderItems(orderId: string, nextToken?: string): Promise<{
     payload: {
       OrderItems: Array<{
+        OrderItemId?: string;
         SellerSKU?: string;
         ASIN?: string;
         QuantityOrdered?: number;
         QuantityShipped?: number;
         Title?: string;
+        ItemPrice?: { CurrencyCode?: string; Amount?: number };
+        ItemTax?: { CurrencyCode?: string; Amount?: number };
+        PromotionDiscount?: { CurrencyCode?: string; Amount?: number };
+        PromotionDiscountTax?: { CurrencyCode?: string; Amount?: number };
+        ShippingPrice?: { CurrencyCode?: string; Amount?: number };
+        ShippingTax?: { CurrencyCode?: string; Amount?: number };
       }>;
       NextToken?: string;
       AmazonOrderId?: string;
@@ -405,6 +413,36 @@ export class SpApiClient {
     reportOptions?: Record<string, string>;
   }): Promise<{ reportId: string }> {
     return this.request("/reports/2021-06-30/reports", { method: "POST", body });
+  }
+
+  /**
+   * GET /reports/2021-06-30/reports
+   * Used to reuse an in-flight or recently finished listings report instead of
+   * creating a new one on every sync round (Amazon often needs 1–3 minutes).
+   */
+  async listReports(params: {
+    reportTypes: string[];
+    processingStatuses?: Array<"IN_QUEUE" | "IN_PROGRESS" | "DONE" | "CANCELLED" | "FATAL" | string>;
+    createdSince?: string;
+    pageSize?: number;
+  }): Promise<{
+    reports: Array<{
+      reportId: string;
+      reportType: string;
+      processingStatus: string;
+      marketplaceIds?: string[];
+      reportDocumentId?: string;
+      createdTime?: string;
+    }>;
+  }> {
+    return this.request("/reports/2021-06-30/reports", {
+      query: {
+        reportTypes: params.reportTypes,
+        processingStatuses: params.processingStatuses,
+        createdSince: params.createdSince,
+        pageSize: params.pageSize ?? 20,
+      },
+    });
   }
 
   async getReport(reportId: string): Promise<{

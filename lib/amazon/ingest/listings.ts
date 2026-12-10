@@ -1,6 +1,7 @@
 import { gunzipSync } from "node:zlib";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { loadSpApiClient } from "@/lib/amazon/credentials";
+import { isAmazonGeneratedReturnSku } from "@/lib/amazon/ignored-skus";
 import { SpApiError, type SpApiClient } from "@/lib/amazon/spapi";
 import { normalizeProductName } from "@/lib/cogs/apply-cogs-version";
 
@@ -41,7 +42,16 @@ export type ListingsSyncResult = {
   newMappings: number;
   updatedMappings: number;
   warnings: string[];
+  /** False when more marketplaces are still due. The caller should request again. */
+  complete: boolean;
+  /** Amazon had not finished this marketplace's report inside the time budget. */
+  pending: boolean;
+  /** Marketplace currently waiting on Amazon's report (when pending). */
+  pendingMarketplaceId?: string | null;
+  remainingMarketplaces: number;
 };
+
+class ReportStillProcessing extends Error {}
 
 const HOME_MARKETPLACES = ["A1F83G8C2ARO7P", "ATVPDKIKX0DER"]; // UK, US first
 
@@ -90,6 +100,8 @@ function pick(row: Record<string, string>, ...keys: string[]) {
 function toListing(marketplaceId: string, row: Record<string, string>): ListingRow | null {
   const sellerSku = pick(row, "seller-sku", "sku");
   if (!sellerSku) return null;
+  // Amazon return/resale SKUs — not seller catalog items.
+  if (isAmazonGeneratedReturnSku(sellerSku)) return null;
   const productIdType = pick(row, "product-id-type");
   const productId = pick(row, "product-id");
   const asin = pick(row, "asin1", "asin") || (productIdType === "1" && productId ? productId : null) || (productId && /^B0[A-Z0-9]{8}$/i.test(productId) ? productId : null);
@@ -110,24 +122,53 @@ function toListing(marketplaceId: string, row: Record<string, string>): ListingR
   };
 }
 
-async function fetchListingsReport(client: SpApiClient, marketplaceId: string): Promise<ListingRow[]> {
-  const created = await client.createReport({
-    reportType: "GET_MERCHANT_LISTINGS_ALL_DATA",
-    marketplaceIds: [marketplaceId],
-  });
-  let documentId = "";
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    await sleep(attempt === 0 ? 4000 : 6000);
-    const status = await client.getReport(created.reportId);
-    if (status.processingStatus === "DONE" && status.reportDocumentId) {
-      documentId = status.reportDocumentId;
-      break;
+const LISTINGS_REPORT_TYPE = "GET_MERCHANT_LISTINGS_ALL_DATA";
+
+async function findExistingListingsReport(
+  client: SpApiClient,
+  marketplaceId: string
+): Promise<{ reportId: string; processingStatus: string; reportDocumentId?: string } | null> {
+  try {
+    const since = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+    const listed = await client.listReports({
+      reportTypes: [LISTINGS_REPORT_TYPE],
+      processingStatuses: ["DONE", "IN_PROGRESS", "IN_QUEUE"],
+      createdSince: since,
+      pageSize: 20,
+    });
+    const matches = (listed.reports || [])
+      .filter((r) => (r.marketplaceIds || []).includes(marketplaceId))
+      .sort((a, b) => String(b.createdTime || "").localeCompare(String(a.createdTime || "")));
+    // Prefer a finished report, then the newest in-flight one.
+    const done = matches.find((r) => r.processingStatus === "DONE" && r.reportDocumentId);
+    if (done) {
+      return {
+        reportId: done.reportId,
+        processingStatus: done.processingStatus,
+        reportDocumentId: done.reportDocumentId,
+      };
     }
-    if (status.processingStatus === "FATAL" || status.processingStatus === "CANCELLED") {
-      throw new Error(`Listings report ${status.processingStatus}`);
+    const inflight = matches.find(
+      (r) => r.processingStatus === "IN_PROGRESS" || r.processingStatus === "IN_QUEUE"
+    );
+    if (inflight) {
+      return {
+        reportId: inflight.reportId,
+        processingStatus: inflight.processingStatus,
+        reportDocumentId: inflight.reportDocumentId,
+      };
     }
+  } catch {
+    // Listing existing reports is best-effort — fall through to createReport.
   }
-  if (!documentId) throw new Error("Listings report timed out");
+  return null;
+}
+
+async function downloadListingsDocument(
+  client: SpApiClient,
+  marketplaceId: string,
+  documentId: string
+): Promise<ListingRow[]> {
   const doc = await client.getReportDocument(documentId);
   const response = await fetch(doc.url);
   if (!response.ok) throw new Error(`Could not download listings report (${response.status})`);
@@ -136,6 +177,42 @@ async function fetchListingsReport(client: SpApiClient, marketplaceId: string): 
   return parseTsv(raw.toString("utf8"))
     .map((row) => toListing(marketplaceId, row))
     .filter((r): r is ListingRow => !!r);
+}
+
+async function fetchListingsReport(client: SpApiClient, marketplaceId: string, maxWaitMs: number): Promise<ListingRow[]> {
+  const started = Date.now();
+  // Reuse an in-flight / recently finished report. Creating a new one every
+  // client round was why multi-marketplace accounts never got past "16 steps left".
+  let reportId = "";
+  let documentId = "";
+  const existing = await findExistingListingsReport(client, marketplaceId);
+  if (existing?.processingStatus === "DONE" && existing.reportDocumentId) {
+    return downloadListingsDocument(client, marketplaceId, existing.reportDocumentId);
+  }
+  if (existing) {
+    reportId = existing.reportId;
+  } else {
+    const created = await client.createReport({
+      reportType: LISTINGS_REPORT_TYPE,
+      marketplaceIds: [marketplaceId],
+    });
+    reportId = created.reportId;
+  }
+
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (Date.now() - started > maxWaitMs) break;
+    await sleep(attempt === 0 ? 2500 : 3000);
+    const status = await client.getReport(reportId);
+    if (status.processingStatus === "DONE" && status.reportDocumentId) {
+      documentId = status.reportDocumentId;
+      break;
+    }
+    if (status.processingStatus === "FATAL" || status.processingStatus === "CANCELLED") {
+      throw new Error(`Listings report ${status.processingStatus}`);
+    }
+  }
+  if (!documentId) throw new ReportStillProcessing(`Listings report for ${marketplaceId} is still processing`);
+  return downloadListingsDocument(client, marketplaceId, documentId);
 }
 
 /**
@@ -148,6 +225,8 @@ export async function syncAmazonListings(input: {
   marketplaceIds?: string[];
   /** Stop requesting further marketplaces after this many ms (function budget). */
   budgetMs?: number;
+  /** How many marketplaces to attempt in this call. The HTTP route uses 1 so it finishes inside the host limit. */
+  maxMarketplaces?: number;
 }): Promise<ListingsSyncResult> {
   const startedAt = Date.now();
   const budget = input.budgetMs ?? 200_000;
@@ -155,7 +234,33 @@ export async function syncAmazonListings(input: {
   const warnings: string[] = [];
   const { client, marketplaceIds: connected } = await loadSpApiClient(accountId);
 
-  const wanted = (input.marketplaceIds?.length ? input.marketplaceIds : connected).filter(Boolean);
+  let wanted = (input.marketplaceIds?.length ? input.marketplaceIds : connected).filter(Boolean);
+  // Accounts that never ran a successful Sellers smoke test can have an empty
+  // marketplace_ids array — sync would report "up to date" with zero rows.
+  if (wanted.length === 0 && !input.marketplaceIds?.length) {
+    try {
+      const parts = await client.getMarketplaceParticipations();
+      wanted = (parts.payload || [])
+        .filter((p) => p.participation?.isParticipating)
+        .map((p) => p.marketplace.id)
+        .filter(Boolean);
+      if (wanted.length > 0) {
+        const { updateMarketplaceIds } = await import("@/lib/amazon/credentials");
+        await updateMarketplaceIds(accountId, wanted);
+        warnings.push(`Discovered ${wanted.length} marketplace(s) via Sellers API and saved them on the connection.`);
+      }
+    } catch (err) {
+      warnings.push(
+        `Could not discover marketplaces: ${err instanceof SpApiError ? err.message : err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (wanted.length === 0) {
+      wanted = [...HOME_MARKETPLACES];
+      const { updateMarketplaceIds } = await import("@/lib/amazon/credentials");
+      await updateMarketplaceIds(accountId, wanted);
+      warnings.push(`No marketplace IDs on the connection — defaulted to Amazon.co.uk / Amazon.com.`);
+    }
+  }
 
   // Home marketplaces first, then the stalest ones, so a run that hits the
   // time budget still rotates through every marketplace over a few runs.
@@ -172,21 +277,42 @@ export async function syncAmazonListings(input: {
     if (homeDiff !== 0) return homeDiff;
     return (lastSynced.get(a) || "").localeCompare(lastSynced.get(b) || "");
   });
+  // A full-account refresh skips marketplaces pulled in the last 20 hours.
+  // An explicit marketplace list always runs.
+  const queue = input.marketplaceIds?.length ? ordered : ordered.filter((id) => (lastSynced.get(id) || "") < freshCutoff);
 
   const marketplaces: ListingsSyncResult["marketplaces"] = [];
   const all: ListingRow[] = [];
   let complete = true;
-  for (const marketplaceId of ordered) {
+  let pending = false;
+  let pendingMarketplaceId: string | null = null;
+  const cap = input.maxMarketplaces && input.maxMarketplaces > 0 ? input.maxMarketplaces : queue.length;
+  let taken = 0;
+  for (const marketplaceId of queue) {
+    if (taken >= cap) {
+      complete = false;
+      break;
+    }
     if (Date.now() - startedAt > budget) {
       complete = false;
       warnings.push(`Stopped before ${marketplaceId}: time budget reached. Remaining marketplaces refresh on the next run.`);
       break;
     }
+    taken += 1;
     try {
-      const rows = await fetchListingsReport(client, marketplaceId);
+      // Leave time to upsert + map after download; Amazon reports often need 1–3 minutes
+      // across several client rounds that reuse the same report id.
+      const rows = await fetchListingsReport(client, marketplaceId, Math.max(12_000, budget - (Date.now() - startedAt) - 6000));
       all.push(...rows);
       marketplaces.push({ marketplaceId, ok: true, rows: rows.length });
     } catch (err) {
+      if (err instanceof ReportStillProcessing) {
+        pending = true;
+        complete = false;
+        pendingMarketplaceId = marketplaceId;
+        marketplaces.push({ marketplaceId, ok: false, rows: 0, error: "Amazon is still preparing this report." });
+        break;
+      }
       const message = err instanceof SpApiError ? `SP-API ${err.status}: ${err.message}` : err instanceof Error ? err.message : String(err);
       marketplaces.push({ marketplaceId, ok: false, rows: 0, error: message });
       if (err instanceof SpApiError && err.status === 403) {
@@ -205,7 +331,9 @@ export async function syncAmazonListings(input: {
   const okMarketplaces = marketplaces.filter((m) => m.ok).map((m) => m.marketplaceId);
   const syncedAt = new Date().toISOString();
   if (okMarketplaces.length > 0) {
-    const rows = all.map((r) => ({
+    const rows = all
+      .filter((r) => !isAmazonGeneratedReturnSku(r.sellerSku))
+      .map((r) => ({
       account_id: accountId,
       marketplace_id: r.marketplaceId,
       seller_sku: r.sellerSku,
@@ -226,6 +354,7 @@ export async function syncAmazonListings(input: {
       if (error) throw new Error(`Could not store listings: ${error.message}`);
     }
     // Listings that disappeared from a refreshed marketplace.
+    // Also drops any leftover AMZN.GR.* return SKUs that we no longer store.
     const { error: delError } = await supabase
       .from("amazon_listings")
       .delete()
@@ -236,19 +365,52 @@ export async function syncAmazonListings(input: {
   }
 
   // ---- Ensure every SKU has a mapping (never invents a cost) ----
+  // Prefer rows from this pull; also fold in stored listings so a previous
+  // invocation that timed out mid-mapping can finish without re-downloading.
   const bySku = new Map<string, ListingRow>();
   const activeSkus = new Set<string>();
-  for (const r of all) {
+  const preferListing = (prev: ListingRow | undefined, next: ListingRow) => {
+    if (!prev) return true;
+    if (HOME_MARKETPLACES.includes(next.marketplaceId) && !HOME_MARKETPLACES.includes(prev.marketplaceId)) return true;
+    if (prev.status !== "Active" && next.status === "Active") return true;
+    return false;
+  };
+  const absorb = (r: ListingRow) => {
+    if (isAmazonGeneratedReturnSku(r.sellerSku)) return;
     const key = r.sellerSku.trim().toUpperCase();
     if (r.status === "Active") activeSkus.add(key);
-    const prev = bySku.get(key);
-    // Prefer the home marketplace / active listing as the representative row.
-    const better = !prev || (HOME_MARKETPLACES.includes(r.marketplaceId) && !HOME_MARKETPLACES.includes(prev.marketplaceId)) || (prev.status !== "Active" && r.status === "Active");
-    if (better) bySku.set(key, r);
+    if (preferListing(bySku.get(key), r)) bySku.set(key, r);
+  };
+  for (const r of all) absorb(r);
+
+  // Recovery / continuation: map SKUs already sitting in amazon_listings.
+  {
+    const { data: stored } = await supabase
+      .from("amazon_listings")
+      .select("marketplace_id, seller_sku, asin, title, price, quantity, fulfillment_channel, status, condition, open_date, image_url")
+      .eq("account_id", accountId)
+      .limit(8000);
+    for (const row of stored || []) {
+      absorb({
+        marketplaceId: String(row.marketplace_id),
+        sellerSku: String(row.seller_sku),
+        asin: row.asin ? String(row.asin) : null,
+        listingId: null,
+        title: row.title ? String(row.title) : null,
+        price: row.price == null ? null : Number(row.price),
+        quantity: row.quantity == null ? null : Number(row.quantity),
+        fulfillmentChannel: row.fulfillment_channel === "fba" ? "fba" : "fbm",
+        status: row.status ? String(row.status) : null,
+        condition: row.condition ? String(row.condition) : null,
+        openDate: row.open_date ? String(row.open_date) : null,
+        imageUrl: row.image_url ? String(row.image_url) : null,
+      });
+    }
   }
 
   let newMappings = 0;
   let updatedMappings = 0;
+  let mappingsRemaining = 0;
   if (bySku.size > 0) {
     const { data: mappings, error: mapError } = await supabase
       .from("sku_mappings")
@@ -262,10 +424,19 @@ export async function syncAmazonListings(input: {
     if (catError) throw new Error(`Could not read product catalog: ${catError.message}`);
     const catalogByName = new Map((catalog || []).map((c) => [normalizeProductName(c.product_name).toLowerCase(), String(c.id)]));
 
+    const toCreate: Array<{ key: string; listing: ListingRow; productName: string }> = [];
+    // Title/ASIN patches are nice-to-have — skip when the clock is tight so we
+    // never burn the whole Hobby ~60s budget on thousands of single-row updates.
+    const canPatch = Date.now() - startedAt < budget - 15_000;
     for (const [key, listing] of bySku) {
       const existing = mappingBySku.get(key);
       if (existing) {
+        if (!canPatch) continue;
         const patch: Record<string, unknown> = {};
+        // Keep amazon_sku casing identical to Seller Central (lookups are case-insensitive).
+        if (listing.sellerSku && listing.sellerSku !== existing.amazon_sku) {
+          patch.amazon_sku = listing.sellerSku;
+        }
         if (!existing.amazon_asin && listing.asin) patch.amazon_asin = listing.asin;
         if (listing.title && listing.title !== existing.amazon_title) patch.amazon_title = listing.title;
         if (Object.keys(patch).length > 0) {
@@ -275,62 +446,105 @@ export async function syncAmazonListings(input: {
         }
         continue;
       }
-
-      // New SKU: find or create the product by listing title (fallback: the SKU itself).
       const productName = normalizeProductName(listing.title || listing.sellerSku).slice(0, 200) || listing.sellerSku;
-      let catalogId = catalogByName.get(productName.toLowerCase());
-      if (!catalogId) {
-        const { data: created, error } = await supabase
-          .from("sku_catalog")
-          .insert({ account_id: accountId, product_name: productName })
-          .select("id")
-          .single();
-        if (error || !created) {
-          warnings.push(`Could not create product for ${listing.sellerSku}: ${error?.message || "unknown"}`);
-          continue;
-        }
-        catalogId = String(created.id);
-        catalogByName.set(productName.toLowerCase(), catalogId);
+      toCreate.push({ key, listing, productName });
+    }
+
+    // Batch-create missing catalog products, then batch-insert mappings.
+    // One-row-at-a-time inserts were timing out Hobby functions on ~3k SKU accounts.
+    const missingNames = Array.from(
+      new Set(toCreate.map((c) => c.productName).filter((name) => !catalogByName.has(name.toLowerCase())))
+    );
+    for (let i = 0; i < missingNames.length; i += 100) {
+      if (Date.now() - startedAt > budget - 8_000) {
+        mappingsRemaining = toCreate.length - newMappings;
+        warnings.push("Stopped mid-mapping to stay inside the server time limit — press Sync again to continue.");
+        break;
       }
-      const { error: insError } = await supabase.from("sku_mappings").insert({
+      const chunk = missingNames.slice(i, i + 100).map((product_name) => ({ account_id: accountId, product_name }));
+      const { data: created, error } = await supabase.from("sku_catalog").insert(chunk).select("id, product_name");
+      if (error) {
+        warnings.push(`Could not create products: ${error.message}`);
+        break;
+      }
+      for (const row of created || []) {
+        catalogByName.set(normalizeProductName(row.product_name).toLowerCase(), String(row.id));
+      }
+    }
+
+    const mappingRows: Array<Record<string, unknown>> = [];
+    for (const item of toCreate) {
+      const catalogId = catalogByName.get(item.productName.toLowerCase());
+      if (!catalogId) continue;
+      mappingRows.push({
         account_id: accountId,
         sku_catalog_id: catalogId,
-        amazon_sku: listing.sellerSku,
-        amazon_asin: listing.asin,
-        amazon_title: listing.title,
+        amazon_sku: item.listing.sellerSku,
+        amazon_asin: item.listing.asin,
+        amazon_title: item.listing.title,
         source: "amazon_listings",
-        // Inactive / incomplete listings stay out of the inventory planner
-        // until someone switches them on under Inventory → Settings → SKU planning.
-        is_planned: activeSkus.has(key),
+        is_planned: activeSkus.has(item.key),
       });
-      if (insError) {
-        warnings.push(`Could not map ${listing.sellerSku}: ${insError.message}`);
-        continue;
+    }
+    for (let i = 0; i < mappingRows.length; i += 200) {
+      if (Date.now() - startedAt > budget - 5_000) {
+        mappingsRemaining = mappingRows.length - i;
+        if (!warnings.some((w) => w.includes("mid-mapping"))) {
+          warnings.push("Stopped mid-mapping to stay inside the server time limit — press Sync again to continue.");
+        }
+        break;
       }
-      newMappings += 1;
+      const chunk = mappingRows.slice(i, i + 200);
+      const { error: insError } = await supabase.from("sku_mappings").insert(chunk);
+      if (insError) {
+        warnings.push(`Could not map SKUs: ${insError.message}`);
+        mappingsRemaining = mappingRows.length - i;
+        break;
+      }
+      newMappings += chunk.length;
     }
   }
 
   const anyOk = okMarketplaces.length > 0;
-  // Only stamp the account-level watermark once every marketplace was
-  // attempted; a budget-cut run leaves it alone so the next run continues.
-  const patch: Record<string, unknown> = {
-    listings_sync_error: anyOk ? null : marketplaces.find((m) => m.error)?.error || "No marketplace could be refreshed.",
-  };
-  if (anyOk && complete) patch.listings_synced_at = syncedAt;
-  await supabase
-    .from("account_amazon_credentials")
-    .update(patch)
-    .eq("account_id", accountId)
-    .eq("provider", "sp-api");
+  const marketsDone = complete && !pending && Math.max(0, queue.length - marketplaces.filter((m) => m.ok).length) === 0;
+  // Only treat "nothing due" as success when we already have synced marketplaces
+  // on file — empty marketplace_ids used to hit queue.length===0 and fake success.
+  const alreadyFresh = queue.length === 0 && lastSynced.size > 0;
+  const mappingsDone = mappingsRemaining === 0;
+  const finishedAll = (anyOk || alreadyFresh) && marketsDone && mappingsDone && !pending;
+  const patch: Record<string, unknown> = {};
+  if (finishedAll || (alreadyFresh && mappingsDone)) {
+    patch.listings_synced_at = syncedAt;
+    patch.listings_sync_error = null;
+  } else if (anyOk || newMappings > 0) {
+    // Partial progress — clear the stale "empty marketplace" error so COGS UI recovers.
+    patch.listings_sync_error = null;
+  } else if (!pending && !anyOk && !alreadyFresh) {
+    patch.listings_sync_error = marketplaces.find((m) => m.error)?.error || "No marketplace could be refreshed.";
+  }
+  if (Object.keys(patch).length > 0) {
+    await supabase.from("account_amazon_credentials").update(patch).eq("account_id", accountId).eq("provider", "sp-api");
+  }
 
+  const refreshed = marketplaces.filter((m) => m.ok).length;
+  // When Amazon is still preparing a report, that marketplace is still due — don't
+  // subtract the failed attempt from the remaining count.
+  const marketsLeft = Math.max(0, queue.length - refreshed);
+  const remaining = marketsLeft + (mappingsRemaining > 0 ? 1 : 0);
   return {
-    ok: anyOk,
+    ok: anyOk || pending || alreadyFresh || newMappings > 0,
     marketplaces,
     listings: all.length,
     distinctSkus: bySku.size,
     newMappings,
     updatedMappings,
-    warnings,
+    warnings:
+      alreadyFresh && mappingsDone && marketsLeft === 0
+        ? ["Listings are already up to date."]
+        : warnings,
+    complete: (alreadyFresh || (complete && !pending && refreshed === Math.max(queue.length, refreshed))) && mappingsDone,
+    pending,
+    pendingMarketplaceId,
+    remainingMarketplaces: remaining,
   };
 }

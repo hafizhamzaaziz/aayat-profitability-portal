@@ -8,6 +8,7 @@ type NotificationPayload = {
   body: string;
   level?: NotificationLevel;
   link?: string;
+  accountId?: string;
   eventKey?: string;
 };
 
@@ -31,6 +32,7 @@ export async function createNotification(
       body: payload.body,
       level: payload.level || "info",
       link: payload.link || null,
+      account_id: payload.accountId || null,
       event_key: payload.eventKey || null,
     })
     .select("id")

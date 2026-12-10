@@ -6,7 +6,8 @@
  * a transaction sheet might reference for the same physical product:
  *   - the seller-managed `cogs.sku`
  *   - the Amazon SKU on the linked `sku_mappings` row (if different)
- *   - the Temu SKU ID on the linked `sku_mappings` row
+ *   - the Temu SKU ID and TikTok seller SKU on that mapping row
+ *   - every Temu or TikTok SKU ticked onto that Amazon row in `channel_sku_links`
  *
  * Why: the COGS table is almost always keyed by the Amazon SKU. When a Temu
  * report runs, the engine looks up by the numeric Temu SKU ID and finds
@@ -26,6 +27,8 @@ type CogsRow = {
   sku: string;
   unit_cost: number | string | null;
   includes_vat: boolean | null;
+  shipping_cost?: number | string | null;
+  handling_cost?: number | string | null;
   effective_from: string | null;
   sku_mapping_id?: string | null;
 };
@@ -37,6 +40,11 @@ type MappingRow = {
   tiktok_seller_sku: string | null;
 };
 
+type LinkRow = {
+  external_sku: string;
+  sku_mapping_id: string | null;
+};
+
 const todayIso = () => new Date().toISOString().slice(0, 10);
 const norm = (value: unknown) => String(value ?? "").trim().toLowerCase();
 
@@ -44,6 +52,8 @@ function toCogsVersion(row: CogsRow): CogsVersion {
   return {
     unitCost: Number(row.unit_cost) || 0,
     includesVat: Boolean(row.includes_vat),
+    shippingCost: Number(row.shipping_cost) || 0,
+    handlingCost: Number(row.handling_cost) || 0,
     effectiveFrom: String(row.effective_from || todayIso()),
   };
 }
@@ -81,11 +91,11 @@ export async function buildBridgedCogsLookup(
   supabase: SupabaseClient,
   accountId: string
 ): Promise<CogsLookup> {
-  const [cogsRes, historyRes, mappingsRes] = await Promise.all([
+  const [cogsRes, historyRes, mappingsRes, linksRes] = await Promise.all([
     fetchAllRows<CogsRow>((from, to) =>
       supabase
         .from("cogs")
-        .select("sku, unit_cost, includes_vat, effective_from, sku_mapping_id")
+        .select("sku, unit_cost, includes_vat, shipping_cost, handling_cost, effective_from, sku_mapping_id")
         .eq("account_id", accountId)
         .order("sku", { ascending: true })
         .range(from, to)
@@ -93,7 +103,7 @@ export async function buildBridgedCogsLookup(
     fetchAllRows<CogsRow>((from, to) =>
       supabase
         .from("cogs_history")
-        .select("sku, unit_cost, includes_vat, effective_from")
+        .select("sku, unit_cost, includes_vat, shipping_cost, handling_cost, effective_from")
         .eq("account_id", accountId)
         .order("effective_from", { ascending: true })
         .order("sku", { ascending: true })
@@ -107,13 +117,32 @@ export async function buildBridgedCogsLookup(
         .order("id", { ascending: true })
         .range(from, to)
     ),
+    fetchAllRows<LinkRow>((from, to) =>
+      supabase
+        .from("channel_sku_links")
+        .select("external_sku, sku_mapping_id")
+        .eq("account_id", accountId)
+        .not("sku_mapping_id", "is", null)
+        .order("external_sku", { ascending: true })
+        .range(from, to)
+    ),
   ]);
 
   if (cogsRes.error) throw cogsRes.error;
   if (historyRes.error) throw historyRes.error;
   if (mappingsRes.error) throw mappingsRes.error;
+  if (linksRes.error) throw linksRes.error;
 
   const mappings = (mappingsRes.data || []) as MappingRow[];
+  const extrasByMapping = new Map<string, string[]>();
+  for (const link of (linksRes.data || []) as LinkRow[]) {
+    if (!link.sku_mapping_id) continue;
+    const ext = norm(link.external_sku);
+    if (!ext) continue;
+    const list = extrasByMapping.get(link.sku_mapping_id) || [];
+    if (!list.includes(ext)) list.push(ext);
+    extrasByMapping.set(link.sku_mapping_id, list);
+  }
 
   // Build two index views over `sku_mappings` keyed by:
   //   - mapping.id         → sister identifiers
@@ -126,6 +155,9 @@ export async function buildBridgedCogsLookup(
     if (m.amazon_sku) ids.push(norm(m.amazon_sku));
     if (m.temu_sku_id) ids.push(norm(m.temu_sku_id));
     if (m.tiktok_seller_sku) ids.push(norm(m.tiktok_seller_sku));
+    for (const extra of extrasByMapping.get(m.id) || []) {
+      if (!ids.includes(extra)) ids.push(extra);
+    }
     if (ids.length === 0) continue;
     sistersById.set(m.id, ids);
     for (const id of ids) {

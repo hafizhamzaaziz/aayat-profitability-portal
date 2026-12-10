@@ -1,11 +1,15 @@
 "use client";
 
-import { useMemo, useState, useTransition } from "react";
+import { useMemo, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import type { InventoryWorkspace, PackProfileRef, Supplier } from "@/lib/inventory/workspace";
+import { buildSkuIndex, displaySku, downloadExcelTemplate, readTableFile } from "@/lib/inventory/spreadsheet";
 import {
   bulkUpdateSkuPlanning,
+  bulkUpsertPackProfiles,
+  cleanupShadowPackLinks,
   deletePackProfile,
+  deletePackProfiles,
   deleteSupplier,
   deleteWarehouse,
   saveInventorySettings,
@@ -16,19 +20,19 @@ import {
   type PackProfileInput,
   type SupplierInput,
 } from "../actions";
-import { Card, EmptyState, Field, Modal, Notice, btn, fmtInt, input, inputSm, td, th } from "../_components/ui";
+import { Card, EmptyState, Field, Modal, Notice, ProductCell, btn, fmtInt, input, inputSm, td, th } from "../_components/ui";
 
 type Tab = "planning" | "suppliers" | "warehouses" | "cartons" | "skus";
 const TABS: Array<{ key: Tab; label: string }> = [
+  { key: "cartons", label: "Carton profiles" },
   { key: "planning", label: "Planning rules" },
   { key: "suppliers", label: "Suppliers" },
   { key: "warehouses", label: "Warehouses" },
-  { key: "cartons", label: "Carton profiles" },
   { key: "skus", label: "SKU planning" },
 ];
 
 export default function SettingsWorkspace({ workspace, accountId, canEdit, initialTab }: { workspace: InventoryWorkspace; accountId: string; canEdit: boolean; initialTab?: string }) {
-  const [tab, setTab] = useState<Tab>((TABS.find((t) => t.key === initialTab)?.key as Tab) || "planning");
+  const [tab, setTab] = useState<Tab>((TABS.find((t) => t.key === initialTab)?.key as Tab) || "cartons");
   const [notice, setNotice] = useState<{ kind: "ok" | "error" | "info"; text: string } | null>(null);
 
   return (
@@ -166,11 +170,28 @@ function Suppliers({ workspace, accountId, canEdit, notify }: SectionProps) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   const [editing, setEditing] = useState<SupplierInput | null>(null);
+  const [editingBaseline, setEditingBaseline] = useState("");
   const skuCount = useMemo(() => {
     const m = new Map<string, number>();
     for (const s of workspace.skus) if (s.supplierId) m.set(s.supplierId, (m.get(s.supplierId) || 0) + 1);
     return m;
   }, [workspace.skus]);
+
+  function supplierSnapshot(input: SupplierInput) {
+    return JSON.stringify(input);
+  }
+
+  function openSupplier(input: SupplierInput) {
+    setEditing(input);
+    setEditingBaseline(supplierSnapshot(input));
+  }
+
+  function closeSupplier() {
+    setEditing(null);
+    setEditingBaseline("");
+  }
+
+  const supplierDirty = Boolean(editing && supplierSnapshot(editing) !== editingBaseline);
 
   function save() {
     if (!editing?.name.trim()) return notify({ kind: "error", text: "Supplier name is required." });
@@ -179,7 +200,7 @@ function Suppliers({ workspace, accountId, canEdit, notify }: SectionProps) {
       if (!res.ok) notify({ kind: "error", text: res.error });
       else {
         notify({ kind: "ok", text: "Supplier saved." });
-        setEditing(null);
+        closeSupplier();
       }
       router.refresh();
     });
@@ -198,7 +219,7 @@ function Suppliers({ workspace, accountId, canEdit, notify }: SectionProps) {
     <Card
       title="Suppliers"
       subtitle="Each supplier's manufacturing and shipping time drives the reorder date for its SKUs. Purchase orders are raised per supplier."
-      actions={canEdit ? <button type="button" className={btn.smallPrimary} onClick={() => setEditing({ ...emptySupplier })}>+ Supplier</button> : null}
+      actions={canEdit ? <button type="button" className={btn.smallPrimary} onClick={() => openSupplier({ ...emptySupplier })}>+ Supplier</button> : null}
     >
       {workspace.suppliers.length === 0 ? (
         <EmptyState>No suppliers yet. Add your manufacturer(s), then assign SKUs to them under “SKU planning”.</EmptyState>
@@ -232,7 +253,7 @@ function Suppliers({ workspace, accountId, canEdit, notify }: SectionProps) {
                   <td className={td("whitespace-nowrap text-right text-xs")}>
                     {canEdit ? (
                       <>
-                        <button type="button" className="text-plum-700 hover:underline" onClick={() => setEditing({ id: s.id, name: s.name, contactName: s.contactName || "", email: s.email || "", phone: s.phone || "", country: s.country || "", currency: s.currency, manufacturingDays: s.manufacturingDays, shippingDays: s.shippingDays, paymentTerms: s.paymentTerms || "", notes: s.notes || "", isActive: s.isActive })}>edit</button>
+                        <button type="button" className="text-plum-700 hover:underline" onClick={() => openSupplier({ id: s.id, name: s.name, contactName: s.contactName || "", email: s.email || "", phone: s.phone || "", country: s.country || "", currency: s.currency, manufacturingDays: s.manufacturingDays, shippingDays: s.shippingDays, paymentTerms: s.paymentTerms || "", notes: s.notes || "", isActive: s.isActive })}>edit</button>
                         <button type="button" className="ml-2 text-rose-600 hover:underline" onClick={() => remove(s)} disabled={pending}>delete</button>
                       </>
                     ) : null}
@@ -244,7 +265,7 @@ function Suppliers({ workspace, accountId, canEdit, notify }: SectionProps) {
         </div>
       )}
       {editing ? (
-        <Modal title={editing.id ? "Edit supplier" : "New supplier"} onClose={() => setEditing(null)}>
+        <Modal title={editing.id ? "Edit supplier" : "New supplier"} onClose={closeSupplier} dirty={supplierDirty}>
           <div className="grid grid-cols-2 gap-3">
             <Field label="Name" className="col-span-2"><input value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} className={input} autoFocus /></Field>
             <Field label="Contact name"><input value={editing.contactName || ""} onChange={(e) => setEditing({ ...editing, contactName: e.target.value })} className={input} /></Field>
@@ -259,7 +280,17 @@ function Suppliers({ workspace, accountId, canEdit, notify }: SectionProps) {
             <label className="col-span-2 flex items-center gap-2 text-sm"><input type="checkbox" checked={editing.isActive !== false} onChange={(e) => setEditing({ ...editing, isActive: e.target.checked })} /> Active</label>
           </div>
           <div className="mt-4 flex justify-end gap-2">
-            <button type="button" className={btn.secondary} onClick={() => setEditing(null)} disabled={pending}>Cancel</button>
+            <button
+              type="button"
+              className={btn.secondary}
+              onClick={() => {
+                if (supplierDirty && !confirm("You have unsaved changes. Discard them?")) return;
+                closeSupplier();
+              }}
+              disabled={pending}
+            >
+              Cancel
+            </button>
             <button type="button" className={btn.primary} onClick={save} disabled={pending}>{pending ? "Saving…" : "Save"}</button>
           </div>
         </Modal>
@@ -333,29 +364,207 @@ function Warehouses({ workspace, accountId, canEdit, notify }: SectionProps) {
 // Carton profiles
 // ---------------------------------------------------------------------------
 
-const emptyPack: PackProfileInput = { profileName: "", unitsPerBox: 0, boxLength: 0, boxWidth: 0, boxHeight: 0, dimensionUnit: "cm", boxWeight: null, weightUnit: "kg" };
+const emptyPack: PackProfileInput = {
+  profileName: "",
+  unitsPerBox: 0,
+  boxLength: 0,
+  boxWidth: 0,
+  boxHeight: 0,
+  dimensionUnit: "cm",
+  boxWeight: null,
+  weightUnit: "kg",
+  mappingIds: [],
+};
 
 function Cartons({ workspace, accountId, canEdit, notify }: SectionProps) {
   const router = useRouter();
+  const fileRef = useRef<HTMLInputElement>(null);
   const [pending, startTransition] = useTransition();
   const [editing, setEditing] = useState<PackProfileInput | null>(null);
+  const [editingBaseline, setEditingBaseline] = useState("");
+  const [skuSearch, setSkuSearch] = useState("");
+  const [listSearch, setListSearch] = useState("");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const skuById = useMemo(() => new Map(workspace.skus.map((s) => [s.mappingId, s])), [workspace.skus]);
   const usage = useMemo(() => {
-    const m = new Map<string, number>();
-    for (const s of workspace.skus) if (s.defaultPackProfileId) m.set(s.defaultPackProfileId, (m.get(s.defaultPackProfileId) || 0) + 1);
+    const m = new Map<string, string[]>();
+    for (const s of workspace.skus) {
+      for (const packId of s.packProfileIds || []) {
+        const list = m.get(packId) || [];
+        list.push(s.mappingId);
+        m.set(packId, list);
+      }
+    }
     return m;
   }, [workspace.skus]);
+
+  const filteredProfiles = useMemo(() => {
+    const q = listSearch.trim().toLowerCase();
+    if (!q) return workspace.packProfiles;
+    return workspace.packProfiles.filter((p) => {
+      if (p.profileName.toLowerCase().includes(q)) return true;
+      const ids = usage.get(p.id) || [];
+      return ids.some((id) => {
+        const s = skuById.get(id);
+        if (!s) return false;
+        return `${s.productName} ${s.amazonSku || ""} ${s.temuSkuId || ""} ${s.tiktokSku || ""} ${s.asin || ""}`
+          .toLowerCase()
+          .includes(q);
+      });
+    });
+  }, [workspace.packProfiles, listSearch, usage, skuById]);
+
+  const filteredIdSet = useMemo(() => new Set(filteredProfiles.map((p) => p.id)), [filteredProfiles]);
+  const selectedVisibleCount = useMemo(
+    () => [...selectedIds].filter((id) => filteredIdSet.has(id)).length,
+    [selectedIds, filteredIdSet]
+  );
+  const allFilteredSelected = filteredProfiles.length > 0 && selectedVisibleCount === filteredProfiles.length;
+
+  function packSnapshot(input: PackProfileInput) {
+    return JSON.stringify({
+      id: input.id || null,
+      profileName: input.profileName,
+      unitsPerBox: input.unitsPerBox,
+      boxLength: input.boxLength,
+      boxWidth: input.boxWidth,
+      boxHeight: input.boxHeight,
+      dimensionUnit: input.dimensionUnit,
+      boxWeight: input.boxWeight,
+      weightUnit: input.weightUnit,
+      mappingIds: [...(input.mappingIds || [])].sort(),
+    });
+  }
+
+  function openEdit(p?: PackProfileRef) {
+    if (!p) {
+      const draft = { ...emptyPack, mappingIds: [] };
+      setEditing(draft);
+      setEditingBaseline(packSnapshot(draft));
+      setSkuSearch("");
+      return;
+    }
+    // Prefer host SKUs only — drop channel shadow mapping ids from the editor.
+    const mappingIds = [...(usage.get(p.id) || [])].filter((id) => {
+      const sku = skuById.get(id);
+      return !sku?.linkedHostMappingId;
+    });
+    const draft: PackProfileInput = {
+      id: p.id,
+      profileName: p.profileName,
+      unitsPerBox: p.unitsPerBox,
+      boxLength: p.boxLength,
+      boxWidth: p.boxWidth,
+      boxHeight: p.boxHeight,
+      dimensionUnit: p.dimensionUnit,
+      boxWeight: p.boxWeight,
+      weightUnit: p.weightUnit,
+      mappingIds,
+    };
+    setEditing(draft);
+    setEditingBaseline(packSnapshot(draft));
+    setSkuSearch("");
+  }
+
+  function closeEdit() {
+    setEditing(null);
+    setEditingBaseline("");
+  }
+
+  function uniqueCopyName(base: string) {
+    const names = new Set(workspace.packProfiles.map((p) => p.profileName.trim().toLowerCase()));
+    const root = base.trim() || "Carton";
+    let candidate = `${root} (copy)`;
+    let n = 2;
+    while (names.has(candidate.toLowerCase())) {
+      candidate = `${root} (copy ${n})`;
+      n += 1;
+    }
+    return candidate;
+  }
+
+  /** Clone a carton into the new-carton editor (no id yet — Save creates it). */
+  function duplicate(p: PackProfileRef) {
+    const mappingIds = [...(usage.get(p.id) || [])].filter((id) => {
+      const sku = skuById.get(id);
+      return !sku?.linkedHostMappingId;
+    });
+    const draft: PackProfileInput = {
+      profileName: uniqueCopyName(p.profileName),
+      unitsPerBox: p.unitsPerBox,
+      boxLength: p.boxLength,
+      boxWidth: p.boxWidth,
+      boxHeight: p.boxHeight,
+      dimensionUnit: p.dimensionUnit,
+      boxWeight: p.boxWeight,
+      weightUnit: p.weightUnit,
+      mappingIds,
+    };
+    setEditing(draft);
+    // Empty baseline so the modal treats the draft as dirty until saved/cancelled.
+    setEditingBaseline("");
+    setSkuSearch("");
+  }
+
+  const cartonDirty = Boolean(editing && packSnapshot(editing) !== editingBaseline);
 
   function save() {
     if (!editing?.profileName.trim()) return notify({ kind: "error", text: "Give the carton a name." });
     if (!(Number(editing.unitsPerBox) > 0)) return notify({ kind: "error", text: "Units per carton must be above zero." });
+    const mappingIds = (editing.mappingIds || []).filter((id) => !skuById.get(id)?.linkedHostMappingId);
     startTransition(async () => {
-      const res = await upsertPackProfile(accountId, editing);
+      const res = await upsertPackProfile(accountId, {
+        ...editing,
+        mappingIds,
+      });
       if (!res.ok) notify({ kind: "error", text: res.error });
       else {
         notify({ kind: "ok", text: "Carton profile saved." });
-        setEditing(null);
+        closeEdit();
       }
       router.refresh();
+    });
+  }
+
+  function cleanupDuplicates() {
+    if (
+      !confirm(
+        "Merge & permanently delete duplicate Temu/TikTok SKU rows?\n\nSales, carton links and channel IDs move onto the Amazon host first. This cannot be undone from the UI."
+      )
+    ) {
+      return;
+    }
+    startTransition(async () => {
+      const res = await cleanupShadowPackLinks(accountId);
+      if (!res.ok) notify({ kind: "error", text: res.error });
+      else {
+        notify({
+          kind: "ok",
+          text: `Removed ${res.data?.deleted ?? 0} duplicate SKU(s): moved ${res.data?.salesMoved ?? 0} sale row(s), merged ${res.data?.salesMerged ?? 0}, migrated ${res.data?.packLinksMigrated ?? 0} carton link(s).`,
+        });
+      }
+      router.refresh();
+    });
+  }
+
+  function toggleSelected(id: string, on: boolean) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
+
+  function toggleSelectAllFiltered() {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        for (const p of filteredProfiles) next.delete(p.id);
+      } else {
+        for (const p of filteredProfiles) next.add(p.id);
+      }
+      return next;
     });
   }
 
@@ -363,47 +572,235 @@ function Cartons({ workspace, accountId, canEdit, notify }: SectionProps) {
     if (!confirm(`Delete “${p.profileName}”?`)) return;
     startTransition(async () => {
       const res = await deletePackProfile(accountId, p.id);
+      if (res.ok) setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(p.id);
+        return next;
+      });
       notify(res.ok ? { kind: "ok", text: "Carton profile deleted." } : { kind: "error", text: res.error });
       router.refresh();
     });
   }
 
+  function removeSelected() {
+    const ids = [...selectedIds].filter((id) => filteredIdSet.has(id) || workspace.packProfiles.some((p) => p.id === id));
+    if (!ids.length) return;
+    const names = ids
+      .map((id) => workspace.packProfiles.find((p) => p.id === id)?.profileName || id)
+      .slice(0, 8);
+    const extra = ids.length > names.length ? ` and ${ids.length - names.length} more` : "";
+    if (!confirm(`Delete ${ids.length} carton profile${ids.length === 1 ? "" : "s"}?\n\n${names.join("\n")}${extra}`)) return;
+    startTransition(async () => {
+      const res = await deletePackProfiles(accountId, ids);
+      if (res.ok) {
+        setSelectedIds(new Set());
+        notify({ kind: "ok", text: `Deleted ${res.data?.deleted ?? ids.length} carton profile(s).` });
+      } else {
+        notify({ kind: "error", text: res.error });
+      }
+      router.refresh();
+    });
+  }
+
+  function downloadTemplate() {
+    const skuList = workspace.skus.map((s) => displaySku(s)).filter(Boolean);
+    const rows = workspace.packProfiles.flatMap((p) => {
+      const ids = usage.get(p.id) || [];
+      if (!ids.length) {
+        return [[p.profileName, p.unitsPerBox, p.boxLength, p.boxWidth, p.boxHeight, p.dimensionUnit, p.boxWeight ?? "", p.weightUnit, ""]];
+      }
+      return ids.map((id) => {
+        const s = workspace.skus.find((x) => x.mappingId === id);
+        return [p.profileName, p.unitsPerBox, p.boxLength, p.boxWidth, p.boxHeight, p.dimensionUnit, p.boxWeight ?? "", p.weightUnit, s ? displaySku(s) : ""];
+      });
+    });
+    void downloadExcelTemplate(`carton-profiles-${workspace.today}.xlsx`, {
+      sheetName: "Cartons",
+      columns: [
+        { header: "carton_name", width: 20 },
+        { header: "units_per_carton", width: 16 },
+        { header: "length", width: 10 },
+        { header: "width", width: 10 },
+        { header: "height", width: 10 },
+        { header: "dimension_unit", width: 14, inlineOptions: ["mm", "cm", "in"] },
+        { header: "weight", width: 10 },
+        { header: "weight_unit", width: 12, inlineOptions: ["kg", "lb"] },
+        { header: "SKU", width: 22, listKey: "skus" },
+      ],
+      lists: { skus: skuList },
+      rows,
+      blankRows: 20,
+    });
+  }
+
+  async function uploadCsv(file: File) {
+    const rows = await readTableFile(file);
+    if (rows.length < 2) return notify({ kind: "error", text: "File needs a header and at least one row." });
+    const header = rows[0].map((h) => h.toLowerCase());
+    const nameIdx = header.findIndex((h) => (h.includes("carton") && h.includes("name")) || h === "name" || h === "profile" || h === "carton_name");
+    const unitsIdx = header.findIndex((h) => h.includes("units"));
+    const lenIdx = header.findIndex((h) => h === "length" || h.includes("length"));
+    const widIdx = header.findIndex((h) => h === "width" || h.includes("width"));
+    const hgtIdx = header.findIndex((h) => h === "height" || h.includes("height"));
+    const dimIdx = header.findIndex((h) => h.includes("dimension"));
+    const wgtIdx = header.findIndex((h) => h === "weight" || (h.includes("weight") && !h.includes("unit")));
+    const wgtUnitIdx = header.findIndex((h) => h.includes("weight") && h.includes("unit"));
+    const skuIdx = header.findIndex((h) => h === "sku" || h.includes("amazon"));
+    if (nameIdx < 0 || unitsIdx < 0) return notify({ kind: "error", text: "Need carton_name and units_per_carton columns." });
+    const parsed = rows.slice(1).map((cols) => {
+      const dimRaw = dimIdx >= 0 ? cols[dimIdx] : "cm";
+      const dim = dimRaw === "mm" || dimRaw === "in" ? dimRaw : "cm";
+      const wuRaw = wgtUnitIdx >= 0 ? cols[wgtUnitIdx] : "kg";
+      return {
+        profileName: cols[nameIdx] || "",
+        unitsPerBox: Number(cols[unitsIdx]) || 0,
+        boxLength: lenIdx >= 0 ? Number(cols[lenIdx]) || 0 : undefined,
+        boxWidth: widIdx >= 0 ? Number(cols[widIdx]) || 0 : undefined,
+        boxHeight: hgtIdx >= 0 ? Number(cols[hgtIdx]) || 0 : undefined,
+        dimensionUnit: dim as "mm" | "cm" | "in",
+        boxWeight: wgtIdx >= 0 && cols[wgtIdx] !== "" ? Number(cols[wgtIdx]) : null,
+        weightUnit: (wuRaw === "lb" ? "lb" : "kg") as "kg" | "lb",
+        amazonSku: skuIdx >= 0 ? cols[skuIdx] || null : null,
+      };
+    }).filter((r) => r.profileName && r.unitsPerBox > 0);
+    if (!parsed.length) return notify({ kind: "error", text: "No valid carton rows found." });
+    startTransition(async () => {
+      const res = await bulkUpsertPackProfiles(accountId, parsed);
+      if (!res.ok) notify({ kind: "error", text: res.error });
+      else notify({ kind: "ok", text: `Saved ${res.data?.profiles} carton profile(s), linked ${res.data?.linked} SKU(s).` });
+      router.refresh();
+    });
+  }
+
   const set = (patch: Partial<PackProfileInput>) => setEditing((e) => (e ? { ...e, ...patch } : e));
+  const selected = new Set(editing?.mappingIds || []);
+  const skuOptions = useMemo(() => {
+    const q = skuSearch.trim().toLowerCase();
+    const matches = (s: (typeof workspace.skus)[number]) => {
+      if (!q) return true;
+      return `${s.productName} ${s.amazonSku || ""} ${s.temuSkuId || ""} ${s.tiktokSku || ""} ${s.asin || ""}`
+        .toLowerCase()
+        .includes(q);
+    };
+    // One product can exist as an Amazon host mapping plus a Temu/TikTok
+    // channel mapping. Display copies host IDs onto the channel row, so both
+    // look identical here — keep the host (and any already-ticked rows).
+    const candidates = workspace.skus.filter(
+      (s) => selected.has(s.mappingId) || !s.linkedHostMappingId
+    );
+    const linked = candidates.filter((s) => selected.has(s.mappingId) && matches(s));
+    const rest = candidates.filter((s) => !selected.has(s.mappingId) && matches(s)).slice(0, q ? 80 : 60);
+    return [...linked, ...rest];
+  }, [workspace.skus, skuSearch, editing?.mappingIds]);
 
   return (
     <Card
       title="Carton profiles"
-      subtitle="Units per carton and carton size. The planner rounds order and shipment quantities to full cartons and estimates pallets from these."
-      actions={canEdit ? <button type="button" className={btn.smallPrimary} onClick={() => setEditing({ ...emptyPack })}>+ Carton</button> : null}
+      subtitle="Units per carton and carton size. One SKU can link to several cartons (e.g. 10/box and 12/box); one carton can cover many SKUs. FBA/PO lines pick the carton; a preferred carton is only for autofill."
+      actions={
+        <>
+          <input
+            value={listSearch}
+            onChange={(e) => setListSearch(e.target.value)}
+            placeholder="Search carton or SKU…"
+            className={inputSm}
+            style={{ width: 200 }}
+          />
+          <button type="button" className={btn.small} onClick={downloadTemplate}>Download Excel</button>
+          {canEdit ? (
+            <>
+              {selectedIds.size > 0 ? (
+                <button
+                  type="button"
+                  className={btn.small}
+                  onClick={removeSelected}
+                  disabled={pending}
+                  style={{ color: "#be123c", borderColor: "#fecdd3" }}
+                >
+                  Delete selected ({selectedIds.size})
+                </button>
+              ) : null}
+              <button type="button" className={btn.small} onClick={cleanupDuplicates} disabled={pending}>
+                Remove duplicate SKUs
+              </button>
+              <button type="button" className={btn.small} onClick={() => fileRef.current?.click()} disabled={pending}>Upload</button>
+              <button type="button" className={btn.smallPrimary} onClick={() => openEdit()}>+ Carton</button>
+              <input ref={fileRef} type="file" accept=".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void uploadCsv(f); }} />
+            </>
+          ) : null}
+        </>
+      }
     >
-      {workspace.packProfiles.length === 0 ? <EmptyState>No carton profiles yet.</EmptyState> : (
+      {workspace.packProfiles.length === 0 ? <EmptyState>No carton profiles yet.</EmptyState> : filteredProfiles.length === 0 ? (
+        <EmptyState>No cartons match “{listSearch.trim()}”.</EmptyState>
+      ) : (
         <div className="overflow-x-auto">
           <table className="min-w-full text-sm">
-            <thead><tr className="bg-slate-50"><th className={th()}>Name</th><th className={th("text-right")}>Units / carton</th><th className={th()}>Size</th><th className={th("text-right")}>Weight</th><th className={th("text-right")}>SKUs</th><th className={th()}></th></tr></thead>
+            <thead>
+              <tr className="bg-slate-50">
+                {canEdit ? (
+                  <th className={th("w-10")}>
+                    <input
+                      type="checkbox"
+                      aria-label="Select all visible cartons"
+                      checked={allFilteredSelected}
+                      ref={(el) => {
+                        if (el) el.indeterminate = selectedVisibleCount > 0 && !allFilteredSelected;
+                      }}
+                      onChange={toggleSelectAllFiltered}
+                    />
+                  </th>
+                ) : null}
+                <th className={th()}>Name</th>
+                <th className={th("text-right")}>Units / carton</th>
+                <th className={th()}>Size</th>
+                <th className={th("text-right")}>Weight</th>
+                <th className={th("text-right")}>SKUs</th>
+                <th className={th()}></th>
+              </tr>
+            </thead>
             <tbody>
-              {workspace.packProfiles.map((p) => (
-                <tr key={p.id} className="border-t border-slate-100">
-                  <td className={td("font-medium")}>{p.profileName}</td>
-                  <td className={td("text-right")}>{fmtInt(p.unitsPerBox)}</td>
-                  <td className={td()}>{p.boxLength} × {p.boxWidth} × {p.boxHeight} {p.dimensionUnit}</td>
-                  <td className={td("text-right")}>{p.boxWeight == null ? "—" : `${p.boxWeight} ${p.weightUnit}`}</td>
-                  <td className={td("text-right")}>{usage.get(p.id) || 0}</td>
-                  <td className={td("whitespace-nowrap text-right text-xs")}>
+              {filteredProfiles.map((p) => {
+                const checked = selectedIds.has(p.id);
+                return (
+                  <tr key={p.id} className={`border-t border-slate-100 ${checked ? "bg-plum-50/40" : ""}`}>
                     {canEdit ? (
-                      <>
-                        <button type="button" className="text-plum-700 hover:underline" onClick={() => setEditing({ id: p.id, profileName: p.profileName, unitsPerBox: p.unitsPerBox, boxLength: p.boxLength, boxWidth: p.boxWidth, boxHeight: p.boxHeight, dimensionUnit: p.dimensionUnit, boxWeight: p.boxWeight, weightUnit: p.weightUnit })}>edit</button>
-                        <button type="button" className="ml-2 text-rose-600 hover:underline" onClick={() => remove(p)} disabled={pending}>delete</button>
-                      </>
+                      <td className={td()}>
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${p.profileName}`}
+                          checked={checked}
+                          onChange={(e) => toggleSelected(p.id, e.target.checked)}
+                        />
+                      </td>
                     ) : null}
-                  </td>
-                </tr>
-              ))}
+                    <td className={td("font-medium")}>{p.profileName}</td>
+                    <td className={td("text-right")}>{fmtInt(p.unitsPerBox)}</td>
+                    <td className={td()}>{p.boxLength} × {p.boxWidth} × {p.boxHeight} {p.dimensionUnit}</td>
+                    <td className={td("text-right")}>{p.boxWeight == null ? "—" : `${p.boxWeight} ${p.weightUnit}`}</td>
+                    <td className={td("text-right")}>{(usage.get(p.id) || []).length}</td>
+                    <td className={td("whitespace-nowrap text-right text-xs")}>
+                      {canEdit ? (
+                        <>
+                          <button type="button" className="text-plum-700 hover:underline" onClick={() => openEdit(p)}>edit</button>
+                          <button type="button" className="ml-2 text-rose-600 hover:underline" onClick={() => remove(p)} disabled={pending}>delete</button>
+                          <button type="button" className="ml-2 text-plum-700 hover:underline" onClick={() => duplicate(p)} disabled={pending}>duplicate</button>
+                        </>
+                      ) : null}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
       )}
       {editing ? (
-        <Modal title={editing.id ? "Edit carton" : "New carton"} onClose={() => setEditing(null)}>
+        <Modal
+          title={editing.id ? "Edit carton" : editingBaseline === "" ? "Duplicate carton" : "New carton"}
+          onClose={closeEdit}
+          dirty={cartonDirty}
+        >
           <div className="grid grid-cols-2 gap-3">
             <Field label="Name" className="col-span-2"><input value={editing.profileName} onChange={(e) => set({ profileName: e.target.value })} className={input} placeholder="Master carton 24pc" autoFocus /></Field>
             <Field label="Units per carton"><input value={editing.unitsPerBox || ""} onChange={(e) => set({ unitsPerBox: Number(e.target.value) || 0 })} className={input} inputMode="numeric" /></Field>
@@ -419,9 +816,53 @@ function Cartons({ workspace, accountId, canEdit, notify }: SectionProps) {
                 <select value={editing.weightUnit} onChange={(e) => set({ weightUnit: e.target.value as "kg" | "lb" })} className={`${input} w-20`}><option value="kg">kg</option><option value="lb">lb</option></select>
               </div>
             </Field>
+            <Field label={`Linked SKUs (${selected.size})`} className="col-span-2">
+              <p className="mb-2 text-xs text-slate-500">Tick every SKU that can use this carton. Other cartons already on a SKU stay linked.</p>
+              <input value={skuSearch} onChange={(e) => setSkuSearch(e.target.value)} className={`${input} mb-2`} placeholder="Search product or SKU…" />
+              <div className="max-h-48 overflow-y-auto rounded-lg border border-slate-200">
+                {skuOptions.map((s) => {
+                  const on = selected.has(s.mappingId);
+                  const otherCount = (s.packProfileIds || []).filter((id) => id !== editing.id).length;
+                  return (
+                    <label key={s.mappingId} className="flex cursor-pointer items-start gap-2 border-b border-slate-100 px-2 py-1.5 text-sm last:border-0 hover:bg-slate-50">
+                      <input
+                        type="checkbox"
+                        className="mt-1"
+                        checked={on}
+                        onChange={() => {
+                          const next = new Set(selected);
+                          if (on) next.delete(s.mappingId);
+                          else next.add(s.mappingId);
+                          set({ mappingIds: Array.from(next) });
+                        }}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <ProductCell productName={s.productName} amazonSku={s.amazonSku} asin={s.asin} temuSkuId={s.temuSkuId} tiktokSku={s.tiktokSku} />
+                        {otherCount > 0 ? (
+                          <span className="mt-0.5 block text-[11px] text-slate-500">
+                            {otherCount} other carton{otherCount === 1 ? "" : "s"} already linked
+                          </span>
+                        ) : null}
+                      </span>
+                    </label>
+                  );
+                })}
+                {skuOptions.length === 0 ? <p className="px-3 py-2 text-xs text-slate-500">No SKUs match.</p> : null}
+              </div>
+            </Field>
           </div>
           <div className="mt-4 flex justify-end gap-2">
-            <button type="button" className={btn.secondary} onClick={() => setEditing(null)} disabled={pending}>Cancel</button>
+            <button
+              type="button"
+              className={btn.secondary}
+              onClick={() => {
+                if (cartonDirty && !confirm("You have unsaved changes. Discard them?")) return;
+                closeEdit();
+              }}
+              disabled={pending}
+            >
+              Cancel
+            </button>
             <button type="button" className={btn.primary} onClick={save} disabled={pending}>{pending ? "Saving…" : "Save"}</button>
           </div>
         </Modal>
@@ -438,6 +879,7 @@ type SkuDraft = { supplierId: string; leadTimeDays: string; moq: string; default
 
 function SkuPlanning({ workspace, accountId, canEdit, notify }: SectionProps) {
   const router = useRouter();
+  const fileRef = useRef<HTMLInputElement>(null);
   const [pending, startTransition] = useTransition();
   const [search, setSearch] = useState("");
   const [showExcluded, setShowExcluded] = useState(true);
@@ -484,15 +926,95 @@ function SkuPlanning({ workspace, accountId, canEdit, notify }: SectionProps) {
     setSelected(new Set());
   }
 
+  function downloadCsv() {
+    const supplierName = new Map(workspace.suppliers.map((s) => [s.id, s.name]));
+    const packName = new Map(workspace.packProfiles.map((p) => [p.id, p.profileName]));
+    const skuList = rows.map((s) => displaySku(s)).filter(Boolean);
+    const supplierList = workspace.suppliers.map((s) => s.name);
+    const cartonList = workspace.packProfiles.map((p) => p.profileName);
+    void downloadExcelTemplate(`sku-planning-${workspace.today}.xlsx`, {
+      sheetName: "SKU planning",
+      columns: [
+        { header: "SKU", width: 22, listKey: "skus" },
+        { header: "Product", width: 28 },
+        { header: "Supplier", width: 20, listKey: "suppliers" },
+        { header: "Lead override", width: 14 },
+        { header: "MOQ", width: 10 },
+        { header: "Carton", width: 18, listKey: "cartons" },
+        { header: "Velocity override", width: 16 },
+        { header: "Planned", width: 10, inlineOptions: ["yes", "no"] },
+      ],
+      lists: { skus: skuList, suppliers: supplierList, cartons: cartonList },
+      rows: rows.map((s) => {
+        const d = draft[s.mappingId];
+        return [
+          displaySku(s),
+          s.productName,
+          d.supplierId ? supplierName.get(d.supplierId) || "" : "",
+          d.leadTimeDays,
+          d.moq,
+          d.defaultPackProfileId ? packName.get(d.defaultPackProfileId) || "" : "",
+          d.velocityOverride,
+          d.isPlanned ? "yes" : "no",
+        ];
+      }),
+      blankRows: 10,
+    });
+  }
+
+  async function uploadCsv(file: File) {
+    const lines = await readTableFile(file);
+    if (lines.length < 2) return notify({ kind: "error", text: "File needs a header and rows." });
+    const header = lines[0].map((h) => h.toLowerCase());
+    const skuIdx = header.findIndex((h) => h === "amazon sku" || h === "sku");
+    const supIdx = header.findIndex((h) => h.includes("supplier"));
+    const leadIdx = header.findIndex((h) => h.includes("lead"));
+    const moqIdx = header.findIndex((h) => h.includes("moq"));
+    const cartonIdx = header.findIndex((h) => h.includes("carton"));
+    const velIdx = header.findIndex((h) => h.includes("velocity"));
+    const plannedIdx = header.findIndex((h) => h.includes("planned"));
+    if (skuIdx < 0) return notify({ kind: "error", text: "Need a SKU column. Download the Excel template and use the dropdown." });
+    const supplierByName = new Map(workspace.suppliers.map((s) => [s.name.trim().toLowerCase(), s.id]));
+    const packByName = new Map(workspace.packProfiles.map((p) => [p.profileName.trim().toLowerCase(), p.id]));
+    const skuIndex = buildSkuIndex(workspace.skus);
+    const payload: Array<{ mappingId: string } & Parameters<typeof bulkUpdateSkuPlanning>[1][number]> = [];
+    for (const cols of lines.slice(1)) {
+      const sku = cols[skuIdx] || "";
+      const mappingId = skuIndex.get(sku.trim().toUpperCase()) || "";
+      if (!mappingId || !draft[mappingId]) continue;
+      const supplierName = supIdx >= 0 ? cols[supIdx] : "";
+      const cartonName = cartonIdx >= 0 ? cols[cartonIdx] : "";
+      const plannedRaw = plannedIdx >= 0 ? cols[plannedIdx].toLowerCase() : "";
+      payload.push({
+        mappingId,
+        supplierId: supplierName ? supplierByName.get(supplierName.toLowerCase()) || null : draft[mappingId].supplierId || null,
+        leadTimeDays: leadIdx >= 0 && cols[leadIdx] !== "" ? Number(cols[leadIdx]) : draft[mappingId].leadTimeDays === "" ? null : Number(draft[mappingId].leadTimeDays),
+        moq: moqIdx >= 0 && cols[moqIdx] !== "" ? Number(cols[moqIdx]) : draft[mappingId].moq === "" ? null : Number(draft[mappingId].moq),
+        defaultPackProfileId: cartonName ? packByName.get(cartonName.toLowerCase()) || null : draft[mappingId].defaultPackProfileId || null,
+        velocityOverride: velIdx >= 0 && cols[velIdx] !== "" ? Number(cols[velIdx]) : draft[mappingId].velocityOverride === "" ? null : Number(draft[mappingId].velocityOverride),
+        isPlanned: plannedIdx >= 0 ? !(plannedRaw === "no" || plannedRaw === "false" || plannedRaw === "0") : draft[mappingId].isPlanned,
+      });
+    }
+    if (!payload.length) return notify({ kind: "error", text: "No matching SKU rows." });
+    startTransition(async () => {
+      const res = await bulkUpdateSkuPlanning(accountId, payload);
+      notify(res.ok ? { kind: "ok", text: `Updated ${res.data?.updated} SKU(s) from upload.` } : { kind: "error", text: res.error });
+      router.refresh();
+    });
+  }
+
   return (
     <Card
       title="SKU planning"
-      subtitle="Assign each SKU to a supplier and carton, and set MOQ. Lead-time and velocity overrides are optional — leave blank to use the supplier's lead time and the blended sales velocity."
+      subtitle="Assign supplier and optional preferred carton (autofill on new FBA/PO lines). Extra cartons are linked under Carton profiles — one SKU can have several. A sole linked carton becomes preferred automatically."
       actions={
         <>
           <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search…" className={inputSm} style={{ width: 180 }} />
           <label className="flex items-center gap-1 text-xs text-slate-600"><input type="checkbox" checked={showExcluded} onChange={(e) => setShowExcluded(e.target.checked)} /> show excluded</label>
+          <button type="button" className={btn.small} onClick={downloadCsv}>Download Excel</button>
+          {canEdit ? <button type="button" className={btn.small} onClick={() => fileRef.current?.click()} disabled={pending}>Upload</button> : null}
           {canEdit ? <button type="button" className={btn.smallPrimary} onClick={save} disabled={pending || dirty.length === 0}>{pending ? "Saving…" : `Save ${dirty.length ? `(${dirty.length})` : ""}`}</button> : null}
+          <input ref={fileRef} type="file" accept=".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void uploadCsv(f); }} />
         </>
       }
     >
@@ -522,7 +1044,7 @@ function SkuPlanning({ workspace, accountId, canEdit, notify }: SectionProps) {
               <th className={th()}>Supplier</th>
               <th className={th("text-right")}>Lead override</th>
               <th className={th("text-right")}>MOQ</th>
-              <th className={th()}>Carton</th>
+              <th className={th()}>Preferred carton</th>
               <th className={th("text-right")}>Velocity override</th>
               <th className={th("text-center")}>Planned</th>
             </tr>
@@ -531,10 +1053,12 @@ function SkuPlanning({ workspace, accountId, canEdit, notify }: SectionProps) {
             {rows.map((s) => {
               const d = draft[s.mappingId];
               const changed = dirty.includes(s.mappingId);
+              const linkedIds = s.packProfileIds || [];
+              const otherPacks = workspace.packProfiles.filter((p) => linkedIds.includes(p.id) && p.id !== d.defaultPackProfileId);
               return (
                 <tr key={s.mappingId} className={`border-t border-slate-100 ${changed ? "bg-amber-50/50" : ""} ${!d.isPlanned ? "opacity-70" : ""}`}>
                   {canEdit ? <td className={td()}><input type="checkbox" checked={selected.has(s.mappingId)} onChange={(e) => { const n = new Set(selected); if (e.target.checked) n.add(s.mappingId); else n.delete(s.mappingId); setSelected(n); }} /></td> : null}
-                  <td className={td()}><span className="block font-medium">{s.productName}</span><span className="block text-xs text-slate-500">{s.amazonSku || s.temuSkuId || s.tiktokSku || ""}{s.asin ? ` · ${s.asin}` : ""}</span></td>
+                  <td className={td()}><ProductCell productName={s.productName} amazonSku={s.amazonSku} asin={s.asin} temuSkuId={s.temuSkuId} tiktokSku={s.tiktokSku} /></td>
                   <td className={td()}>
                     <select value={d.supplierId} onChange={(e) => patch(s.mappingId, { supplierId: e.target.value })} className={inputSm} disabled={!canEdit} style={{ minWidth: 150 }}>
                       <option value="">—</option>
@@ -548,6 +1072,11 @@ function SkuPlanning({ workspace, accountId, canEdit, notify }: SectionProps) {
                       <option value="">—</option>
                       {workspace.packProfiles.map((p) => <option key={p.id} value={p.id}>{p.profileName} ({p.unitsPerBox})</option>)}
                     </select>
+                    {otherPacks.length > 0 ? (
+                      <span className="mt-1 block text-[11px] text-slate-500">
+                        Also: {otherPacks.map((p) => `${p.profileName} (${p.unitsPerBox})`).join(", ")}
+                      </span>
+                    ) : null}
                   </td>
                   <td className={td("text-right")}><input value={d.velocityOverride} onChange={(e) => patch(s.mappingId, { velocityOverride: e.target.value })} className={`${inputSm} w-20 text-right`} inputMode="decimal" placeholder="auto" disabled={!canEdit} /></td>
                   <td className={td("text-center")}><input type="checkbox" checked={d.isPlanned} onChange={(e) => patch(s.mappingId, { isPlanned: e.target.checked })} disabled={!canEdit} /></td>

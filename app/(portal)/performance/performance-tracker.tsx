@@ -81,6 +81,11 @@ function decodeIdentifier(raw: string | null) {
   return value;
 }
 
+function comparisonKey(row: { asin: string | null; product_name: string }) {
+  const id = decodeIdentifier(row.asin);
+  return id || `name:${row.product_name.trim().toLowerCase()}`;
+}
+
 function valueColorClass(current: number | null, previous: number | null, trend: "higher_better" | "lower_better") {
   if (current == null || previous == null) return "text-slate-900";
   if (current === previous) return "text-slate-900";
@@ -328,13 +333,19 @@ export default function PerformanceTracker({ accountId, canEdit }: Props) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ accountId }),
       });
-      const payload = (await response.json()) as {
+      const raw = await response.text();
+      let payload: {
         ok?: boolean;
         upserted?: number;
         weekStart?: string;
         warnings?: string[];
         error?: string;
       };
+      try {
+        payload = JSON.parse(raw) as typeof payload;
+      } catch {
+        throw new Error(raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 240) || `Amazon fill failed (${response.status})`);
+      }
       if (!response.ok || payload.ok === false) {
         throw new Error(payload.error || `Amazon fill failed (${response.status})`);
       }
@@ -430,20 +441,20 @@ export default function PerformanceTracker({ accountId, canEdit }: Props) {
 
     rows.forEach((row) => {
       if (inferPlatformFromIdentifier(row.asin) !== activePlatform) return;
-      const key = `${decodeIdentifier(row.asin)}::${row.product_name.trim().toLowerCase()}`;
+      const key = comparisonKey(row);
       if (row.recorded_date === previousWeekStart && !previousByKey.has(key)) {
         previousByKey.set(key, row);
       }
     });
 
     selected.forEach((row) => {
-      const key = `${decodeIdentifier(row.asin)}::${row.product_name.trim().toLowerCase()}`;
+      const key = comparisonKey(row);
       if (!selectedByKey.has(key)) selectedByKey.set(key, row);
     });
 
     return Array.from(selectedByKey.values())
       .map((row) => {
-        const key = `${decodeIdentifier(row.asin)}::${row.product_name.trim().toLowerCase()}`;
+        const key = comparisonKey(row);
         const previous = previousByKey.get(key) || null;
         return { current: row, previous };
       })

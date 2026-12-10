@@ -99,7 +99,7 @@ export async function POST(request: NextRequest) {
         .filter(Boolean);
 
       const { client, marketplaceIds } = await loadSpApiClient(accountId);
-      const dates = await fetchPurchaseDatesByOrderId({ client, marketplaceIds, orderIds });
+      const { dates } = await fetchPurchaseDatesByOrderId({ client, marketplaceIds, orderIds });
 
       let stamped = 0;
       let alreadyHad = 0;

@@ -59,7 +59,13 @@ export default function ParentItemBoard({
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId }),
       });
-      const body = (await response.json()) as { ok?: boolean; error?: string };
+      const text = await response.text();
+      let body: { ok?: boolean; error?: string };
+      try {
+        body = JSON.parse(text) as { ok?: boolean; error?: string };
+      } catch {
+        throw new Error(text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 240) || "Amazon report failed");
+      }
       if (!response.ok || !body.ok) throw new Error(body.error || "Amazon report failed");
       setMessage("Parent-item report loaded. Performance rows for the latest completed week now use those parent ASINs.");
       router.refresh();

@@ -1,5 +1,6 @@
 import { gunzipSync } from "node:zlib";
 import { loadSpApiClient } from "@/lib/amazon/credentials";
+import { SpApiError } from "@/lib/amazon/spapi";
 
 export type SalesTrafficAsinRow = {
   parentAsin: string;
@@ -55,16 +56,26 @@ export async function fetchSalesAndTraffic(input: {
 }): Promise<SalesTrafficReport> {
   const { client, marketplaceIds } = await loadSpApiClient(input.accountId);
   const marketplaceId = marketplaceIds[0] || "A1F83G8C2ARO7P";
-  const created = await client.createReport({
-    reportType: "GET_SALES_AND_TRAFFIC_REPORT",
-    marketplaceIds: [marketplaceId],
-    dataStartTime: `${input.from}T00:00:00Z`,
-    dataEndTime: endIso(input.to),
-    reportOptions: {
-      dateGranularity: "DAY",
-      asinGranularity: input.asinGranularity,
-    },
-  });
+  let created: { reportId: string };
+  try {
+    created = await client.createReport({
+      reportType: "GET_SALES_AND_TRAFFIC_REPORT",
+      marketplaceIds: [marketplaceId],
+      dataStartTime: `${input.from}T00:00:00Z`,
+      dataEndTime: endIso(input.to),
+      reportOptions: {
+        dateGranularity: "DAY",
+        asinGranularity: input.asinGranularity,
+      },
+    });
+  } catch (err) {
+    if (err instanceof SpApiError && err.status === 403) {
+      throw new Error(
+        "Amazon refused the parent-item sales report. The app is connected, but Seller Central’s “Detail page sales and traffic” report needs the Brand Analytics role, and Amazon has not approved that role yet. Dashboard cards and Performance parent ASINs stay empty until it is approved. Orders, finance, ads and the listings catalog do not need it."
+      );
+    }
+    throw err;
+  }
   const reportId = created.reportId;
   let documentId = "";
   for (let attempt = 0; attempt < 24; attempt += 1) {

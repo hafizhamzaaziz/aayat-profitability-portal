@@ -11,7 +11,7 @@ const OPEN = new Set(["ordered", "in_production", "shipped", "partially_received
 
 export default function PurchaseOrderList({ orders, accountId, currency }: { orders: PurchaseOrderListRow[]; accountId: string; currency: string }) {
   const money = useMoney(currency);
-  const [filter, setFilter] = useState<"open" | "all" | "draft" | "closed">("open");
+  const [filter, setFilter] = useState<"open" | "all" | "draft" | "closed">("all");
   const [search, setSearch] = useState("");
 
   const visible = useMemo(() => {
@@ -44,10 +44,10 @@ export default function PurchaseOrderList({ orders, accountId, currency }: { ord
           <>
             <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search PO, supplier…" className={`${input} sm:w-60`} />
             <select value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)} className={`${input} sm:w-40`}>
+              <option value="all">All</option>
               <option value="open">Open</option>
               <option value="draft">Drafts</option>
               <option value="closed">Received / closed</option>
-              <option value="all">All</option>
             </select>
           </>
         }

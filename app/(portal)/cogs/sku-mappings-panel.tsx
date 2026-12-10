@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import Papa from "papaparse";
 import * as XLSX from "xlsx";
+import { isAmazonGeneratedReturnSku } from "@/lib/amazon/ignored-skus";
 import { createClient } from "@/lib/supabase/client";
 import FileDropzone from "@/components/ui/file-dropzone";
 
@@ -36,11 +37,11 @@ function normalizeProductName(input: unknown) {
     .trim();
 }
 
+/** Trim / tidy SKU tokens without forcing UPPERCASE — Amazon SKUs are case-sensitive. */
 function normalizeSkuToken(input: unknown) {
   const raw = String(input ?? "")
     .replace(/\u00a0/g, " ")
-    .trim()
-    .toUpperCase();
+    .trim();
   if (!raw) return "";
   if (/^\d+\.0+$/.test(raw)) return raw.replace(/\.0+$/, "");
   return raw;
@@ -116,29 +117,31 @@ export default function SkuMappingsPanel({ accountId, canEdit }: Props) {
       setLoading(false);
       return;
     }
-    const mapped = (data || []).map((row) => {
-      const rec = row as unknown as {
-        id: string;
-        sku_catalog_id: string;
-        amazon_sku: string | null;
-        temu_sku_id: string | null;
-        tiktok_seller_sku: string | null;
-        lead_time_days: number | null;
-        created_at: string;
-        sku_catalog?: { product_name?: string; temu_goods_id?: string | null } | null;
-      };
-      return {
-        id: rec.id,
-        sku_catalog_id: rec.sku_catalog_id,
-        product_name: rec.sku_catalog?.product_name || "Unnamed product",
-        amazon_sku: rec.amazon_sku,
-        temu_sku_id: rec.temu_sku_id,
-        tiktok_seller_sku: rec.tiktok_seller_sku,
-        temu_goods_id: rec.sku_catalog?.temu_goods_id ?? null,
-        lead_time_days: rec.lead_time_days,
-        created_at: rec.created_at,
-      } as MappingRow;
-    });
+    const mapped = (data || [])
+      .map((row) => {
+        const rec = row as unknown as {
+          id: string;
+          sku_catalog_id: string;
+          amazon_sku: string | null;
+          temu_sku_id: string | null;
+          tiktok_seller_sku: string | null;
+          lead_time_days: number | null;
+          created_at: string;
+          sku_catalog?: { product_name?: string; temu_goods_id?: string | null } | null;
+        };
+        return {
+          id: rec.id,
+          sku_catalog_id: rec.sku_catalog_id,
+          product_name: rec.sku_catalog?.product_name || "Unnamed product",
+          amazon_sku: rec.amazon_sku,
+          temu_sku_id: rec.temu_sku_id,
+          tiktok_seller_sku: rec.tiktok_seller_sku,
+          temu_goods_id: rec.sku_catalog?.temu_goods_id ?? null,
+          lead_time_days: rec.lead_time_days,
+          created_at: rec.created_at,
+        } as MappingRow;
+      })
+      .filter((row) => !isAmazonGeneratedReturnSku(row.amazon_sku));
     setRows(mapped);
     setTotalCount(Number(count || (trimmedSearch ? mapped.length : 0)));
     setLoading(false);
@@ -266,15 +269,32 @@ export default function SkuMappingsPanel({ accountId, canEdit }: Props) {
 
     try {
       const supabase = createClient();
-      const { data: existingData, error: existingError } = await supabase
-        .from("sku_mappings")
-        .select("id, sku_catalog_id, amazon_sku, temu_sku_id, tiktok_seller_sku")
-        .eq("account_id", accountId);
+      const [{ data: existingData, error: existingError }, { data: channelLinks, error: channelLinksError }] =
+        await Promise.all([
+          supabase
+            .from("sku_mappings")
+            .select("id, sku_catalog_id, amazon_sku, temu_sku_id, tiktok_seller_sku")
+            .eq("account_id", accountId),
+          supabase
+            .from("channel_sku_links")
+            .select("platform, external_sku, sku_mapping_id")
+            .eq("account_id", accountId)
+            .not("sku_mapping_id", "is", null),
+        ]);
       if (existingError) throw existingError;
+      if (channelLinksError) throw channelLinksError;
+
+      const hostByChannel = new Map<string, string>();
+      for (const link of channelLinks || []) {
+        const external = String(link.external_sku || "").trim().toUpperCase();
+        if (!external || !link.sku_mapping_id) continue;
+        hostByChannel.set(`${link.platform}:${external}`, String(link.sku_mapping_id));
+      }
 
       const byAmazon = new Map<string, { id: string; sku_catalog_id: string }>();
       const byTemu = new Map<string, { id: string; sku_catalog_id: string }>();
       const byTiktok = new Map<string, { id: string; sku_catalog_id: string }>();
+      const byId = new Map<string, { id: string; sku_catalog_id: string }>();
       const byCatalog = new Map<
         string,
         { id: string; amazon_sku: string | null; temu_sku_id: string | null; tiktok_seller_sku: string | null }[]
@@ -289,6 +309,7 @@ export default function SkuMappingsPanel({ accountId, canEdit }: Props) {
         };
         if (!rec.id || !rec.sku_catalog_id) return;
         const payload = { id: rec.id, sku_catalog_id: rec.sku_catalog_id };
+        byId.set(rec.id, payload);
         if (rec.amazon_sku) byAmazon.set(rec.amazon_sku.trim().toUpperCase(), payload);
         if (rec.temu_sku_id) byTemu.set(rec.temu_sku_id.trim().toUpperCase(), payload);
         if (rec.tiktok_seller_sku) byTiktok.set(rec.tiktok_seller_sku.trim().toUpperCase(), payload);
@@ -319,7 +340,15 @@ export default function SkuMappingsPanel({ accountId, canEdit }: Props) {
           continue;
         }
 
+        // Channel-only rows that are already ticked onto an Amazon host must
+        // update that host — never create a second sku_mappings duplicate.
+        const linkedHostId =
+          (!amazonSku && temuSkuId && hostByChannel.get(`temu:${temuSkuId}`)) ||
+          (!amazonSku && tiktokSellerSku && hostByChannel.get(`tiktok:${tiktokSellerSku}`)) ||
+          null;
+
         const existing =
+          (linkedHostId && byId.get(linkedHostId)) ||
           (amazonSku && byAmazon.get(amazonSku)) ||
           (temuSkuId && byTemu.get(temuSkuId)) ||
           (tiktokSellerSku && byTiktok.get(tiktokSellerSku)) ||
@@ -334,14 +363,16 @@ export default function SkuMappingsPanel({ accountId, canEdit }: Props) {
             .eq("id", existing.sku_catalog_id);
           if (catalogError) throw catalogError;
 
+          // When attaching channel ids onto an Amazon host, never blank its seller SKU.
+          const mappingPatch: Record<string, unknown> = {
+            lead_time_days: Number.isFinite(leadTimeDays) ? leadTimeDays : null,
+          };
+          if (amazonSku) mappingPatch.amazon_sku = amazonSku;
+          if (temuSkuId) mappingPatch.temu_sku_id = temuSkuId;
+          if (tiktokSellerSku) mappingPatch.tiktok_seller_sku = tiktokSellerSku;
           const { error: mappingError } = await supabase
             .from("sku_mappings")
-            .update({
-              amazon_sku: amazonSku || null,
-              temu_sku_id: temuSkuId || null,
-              tiktok_seller_sku: tiktokSellerSku || null,
-              lead_time_days: Number.isFinite(leadTimeDays) ? leadTimeDays : null,
-            })
+            .update(mappingPatch)
             .eq("id", existing.id);
           if (mappingError) throw mappingError;
           updated += 1;
@@ -806,7 +837,7 @@ function EditableMappingRow({
         {canEdit ? (
           <input
             value={row.amazon_sku || ""}
-            onChange={(e) => onChange({ amazon_sku: e.target.value.toUpperCase() || null })}
+            onChange={(e) => onChange({ amazon_sku: e.target.value.trim() || null })}
             className="w-full rounded-lg border border-slate-300 px-2 py-1"
           />
         ) : (

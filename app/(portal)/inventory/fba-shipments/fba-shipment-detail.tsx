@@ -8,7 +8,7 @@ import type { InventoryWorkspace } from "@/lib/inventory/workspace";
 import { cancelFbaShipment, deleteFbaShipment, receiveFbaShipment, replaceFbaShipmentItems, shipFbaShipment, updateFbaShipment } from "../actions";
 import { inventoryHref } from "../_components/inventory-shell";
 import { LineEditor, lineBoxes, newLine, type EditableLine } from "../_components/line-editor";
-import { Card, DocStatus, Field, Modal, Notice, btn, fmtDec, fmtInt, input, inputSm, td, th } from "../_components/ui";
+import { Card, DocStatus, Field, Modal, Notice, LinkedProduct, btn, fmtDec, fmtInt, input, inputSm, td, th } from "../_components/ui";
 
 const FLOW = ["draft", "shipped", "receiving", "closed"];
 
@@ -172,7 +172,7 @@ export default function FbaShipmentDetailView({ shipment: sh, workspace, account
                   const diff = it.receivedUnits - it.sentUnits;
                   return (
                     <tr key={it.id} className="border-t border-slate-100">
-                      <td className={td()}><span className="block font-medium">{it.sku}</span><span className="block text-xs text-slate-500">{it.productName}</span></td>
+                      <td className={td()}><LinkedProduct sku={workspace.skus.find((s) => s.mappingId === it.mappingId)} fallbackName={it.productName} fallbackSku={it.sku} /></td>
                       <td className={td("font-mono text-xs")}>{it.asin || "—"}</td>
                       <td className={td("text-right")}>{fmtInt(it.plannedUnits)}</td>
                       <td className={td("text-right")}>{isDraft ? "—" : fmtInt(it.sentUnits)}</td>
@@ -227,7 +227,7 @@ function ShipModal({ sh, workspace, accountId, onClose, onDone, onError }: { sh:
   }
 
   return (
-    <Modal title="Mark as shipped" onClose={onClose} wide>
+    <Modal title="Mark as shipped" onClose={onClose} wide dirty>
       <p className="text-sm text-slate-600">Confirm what actually left the warehouse. The warehouse stock drops by these units and they count as “in transit” until Amazon checks them in.</p>
       <div className="mt-3 grid gap-3 md:grid-cols-4">
         <Field label="Ship date"><input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={input} /></Field>
@@ -251,7 +251,7 @@ function ShipModal({ sh, workspace, accountId, onClose, onDone, onError }: { sh:
             const over = row?.warehouseOnHand != null && sending > row.warehouseOnHand;
             return (
               <tr key={i.id} className="border-t border-slate-100">
-                <td className={td()}><span className="font-medium">{i.sku}</span><span className="block text-xs text-slate-500">{i.productName}</span></td>
+                <td className={td()}><LinkedProduct sku={workspace.skus.find((s) => s.mappingId === i.mappingId)} fallbackName={i.productName} fallbackSku={i.sku} /></td>
                 <td className={td("text-right")}>{fmtInt(i.plannedUnits)}</td>
                 <td className={td("text-right")}>{row?.warehouseOnHand == null ? "—" : fmtInt(row.warehouseOnHand)}</td>
                 <td className={td("w-32 text-right")}>
@@ -274,23 +274,24 @@ function ShipModal({ sh, workspace, accountId, onClose, onDone, onError }: { sh:
 function ReceiveModal({ sh, workspace, accountId, onClose, onDone, onError }: { sh: FbaShipmentDetail; workspace: InventoryWorkspace; accountId: string; onClose: () => void; onDone: (t: string) => void; onError: (t: string) => void }) {
   const [pending, startTransition] = useTransition();
   const [date, setDate] = useState(workspace.today);
-  const [close, setClose] = useState(false);
+  // Default closed: Amazon often finishes receiving with short/over counts.
+  const [close, setClose] = useState(true);
   const [qty, setQty] = useState<Record<string, string>>(() => Object.fromEntries(sh.items.map((i) => [i.id, String(i.receivedUnits || i.sentUnits)])));
 
   function submit() {
     startTransition(async () => {
       const res = await receiveFbaShipment(accountId, { shipmentId: sh.id, date, close, lines: sh.items.map((i) => ({ itemId: i.id, receivedUnits: Number(qty[i.id]) || 0 })) });
       if (!res.ok) onError(res.error);
-      else onDone(res.data!.status === "closed" ? "Shipment closed. FBA stock updated with the units Amazon received." : "Received units recorded. Shipment stays open until everything is checked in.");
+      else onDone(res.data!.status === "closed" ? "Shipment closed. FBA stock updated with the units Amazon received (discrepancies are fine)." : "Received units recorded. Shipment left open for more check-ins.");
     });
   }
 
   return (
-    <Modal title="Received at Amazon" onClose={onClose} wide>
-      <p className="text-sm text-slate-600">Enter the total units Amazon has checked in so far for each SKU (from the shipment’s “Received” column in Seller Central). FBA stock increases by the change; shortfalls are highlighted for a reimbursement claim.</p>
+    <Modal title="Received at Amazon" onClose={onClose} wide dirty>
+      <p className="text-sm text-slate-600">Enter the total units Amazon has checked in for each SKU (Seller Central “Received”). FBA stock increases by the change. Amazon can close a shipment short or over — tick close below even when diffs remain.</p>
       <div className="mt-3 grid gap-3 md:grid-cols-3">
         <Field label="Date"><input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={input} /></Field>
-        <label className="flex items-end gap-2 pb-2 text-sm text-slate-700"><input type="checkbox" checked={close} onChange={(e) => setClose(e.target.checked)} /> Close shipment now (Amazon has finished receiving)</label>
+        <label className="flex items-end gap-2 pb-2 text-sm text-slate-700"><input type="checkbox" checked={close} onChange={(e) => setClose(e.target.checked)} /> Close shipment now (Amazon finished — OK with discrepancies)</label>
       </div>
       <table className="mt-4 min-w-full text-sm">
         <thead>
@@ -308,7 +309,7 @@ function ReceiveModal({ sh, workspace, accountId, onClose, onDone, onError }: { 
             const diff = v - i.sentUnits;
             return (
               <tr key={i.id} className="border-t border-slate-100">
-                <td className={td()}><span className="font-medium">{i.sku}</span><span className="block text-xs text-slate-500">{i.productName}</span></td>
+                <td className={td()}><LinkedProduct sku={workspace.skus.find((s) => s.mappingId === i.mappingId)} fallbackName={i.productName} fallbackSku={i.sku} /></td>
                 <td className={td("text-right")}>{fmtInt(i.sentUnits)}</td>
                 <td className={td("text-right")}>{fmtInt(i.receivedUnits)}</td>
                 <td className={td("w-36 text-right")}><input value={qty[i.id] ?? ""} onChange={(e) => setQty({ ...qty, [i.id]: e.target.value })} className={`${inputSm} text-right`} inputMode="numeric" /></td>

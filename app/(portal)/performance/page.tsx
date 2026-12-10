@@ -61,6 +61,7 @@ export default async function PerformancePage({
           level: "info",
           eventKey: `weekly-performance-reminder:${user.id}:${account.id}:${isoDate}`,
           link: `/performance?accountId=${account.id}`,
+          accountId: account.id,
         });
       } catch {
         // non-blocking reminder path

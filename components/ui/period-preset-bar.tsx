@@ -1,8 +1,6 @@
 "use client";
 
-import { PERIOD_PRESET_LABELS, type PeriodPreset } from "@/lib/utils/period-presets";
-
-const PRESETS: PeriodPreset[] = ["today", "yesterday", "mtd", "this_month_forecast", "last_month", "custom"];
+import { PERIOD_PRESET_LABELS, UI_PERIOD_PRESETS, type PeriodPreset } from "@/lib/utils/period-presets";
 
 type Props = {
   value: PeriodPreset;
@@ -14,11 +12,13 @@ type Props = {
 };
 
 export default function PeriodPresetBar({ value, from, to, disabled, onPreset, onCustomChange }: Props) {
+  const shown = UI_PERIOD_PRESETS.includes(value) ? value : "custom";
+
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap gap-1.5">
-        {PRESETS.map((preset) => {
-          const active = value === preset;
+        {UI_PERIOD_PRESETS.map((preset) => {
+          const active = shown === preset;
           return (
             <button
               key={preset}
@@ -36,7 +36,7 @@ export default function PeriodPresetBar({ value, from, to, disabled, onPreset, o
           );
         })}
       </div>
-      {value === "custom" ? (
+      {shown === "custom" ? (
         <div className="flex flex-wrap items-end gap-2">
           <div>
             <label className="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">From</label>
@@ -62,7 +62,6 @@ export default function PeriodPresetBar({ value, from, to, disabled, onPreset, o
       ) : (
         <p className="text-xs text-slate-500">
           {from} → {to}
-          {value === "this_month_forecast" ? " · forecast = MTD pace × days remaining in month" : ""}
         </p>
       )}
     </div>

@@ -40,6 +40,7 @@
  *     net sales.
  */
 
+import { amazonGeneratedReturnParentSku } from "@/lib/amazon/ignored-skus";
 import type { CogsLookup, CogsVersion, SkuLine } from "./types";
 import { VAT_RATE_DEFAULT } from "./types";
 
@@ -68,11 +69,8 @@ function costForSku(
 ): CogsVersion | null {
   const direct = resolveCogsVersionLocal(cogsLookup, sku, txDateIso);
   if (direct) return direct;
-  if (sku.toLowerCase().startsWith("amzn.gr.")) {
-    const rest = sku.slice("amzn.gr.".length);
-    const parent = rest.split("-")[0];
-    if (parent) return resolveCogsVersionLocal(cogsLookup, parent, txDateIso);
-  }
+  const parent = amazonGeneratedReturnParentSku(sku);
+  if (parent) return resolveCogsVersionLocal(cogsLookup, parent, txDateIso);
   return null;
 }
 
@@ -367,6 +365,8 @@ export type TemuDerivedTotals = {
   // Revenue (ex-VAT, signed; refunds netted)
   netSales: number;          // Order + Refund product+shipping ex-VAT
   cogs: number;              // negative
+  shipping: number;          // always 0 on Temu (FBM shipping is Amazon-only)
+  handling: number;          // negative non-VAT handling
   grossProfit: number;
 
   // Ex-VAT costs (signed, negative)
@@ -810,8 +810,9 @@ export function deriveTemuTotals(input: {
   const returnCreditsGross =
     p.returnShippingCreditGross + p.sellerRepaymentGross + p.otherUnknownGross;
 
-  // ---- COGS ----
+  // ---- COGS + handling (non-VAT; Amazon FBM shipping does not apply on Temu) ----
   let cogsExVat = 0;
+  let handlingExVat = 0;
   let cogsVat = 0;
   let matchedSkus = 0;
   let unmatchedSkus = 0;
@@ -850,6 +851,7 @@ export function deriveTemuTotals(input: {
         cogsVat += cv.unitCost * units * cogsVatReclaimFraction * vatRate;
       }
     }
+    handlingExVat += -(Number(cv.handlingCost) || 0) * units;
   }
 
   // ---- Roll-up ex-VAT costs ----
@@ -866,7 +868,7 @@ export function deriveTemuTotals(input: {
     penaltiesExvat +
     returnCreditsExvat;
 
-  const grossProfit = netSales + cogsExVat;
+  const grossProfit = netSales + cogsExVat + handlingExVat;
   const operatingProfit = grossProfit + totalTemuFeesExvat;
 
   // ---- Input VAT roll-up ----
@@ -906,6 +908,8 @@ export function deriveTemuTotals(input: {
   return {
     netSales: round2(netSales),
     cogs: round2(cogsExVat),
+    shipping: 0,
+    handling: round2(handlingExVat),
     grossProfit: round2(grossProfit),
 
     serviceFeesExvat: round2(serviceFeesExvat),
@@ -1040,14 +1044,17 @@ export function computeTemuPerSku(input: {
     const productSalesNet = retail + pd + sd + pi;
     const netSales = productSalesNet + ship; // ex-VAT
 
-    // COGS
+    // COGS + handling (shipping is Amazon FBM-only)
     const cv = costForSku(cogsLookup, sku, defaultDateIso);
     let cogs = 0;
+    const shippingCost = 0;
+    let handlingCost = 0;
     let costKnown = false;
     if (cv && units > 0) {
       costKnown = true;
       const unitNet = cv.includesVat && vatRate > 0 ? cv.unitCost / (1 + vatRate) : cv.unitCost;
       cogs = -unitNet * units; // negative
+      handlingCost = -(Number(cv.handlingCost) || 0) * units;
     }
 
     // Service fee → ex-VAT
@@ -1085,7 +1092,7 @@ export function computeTemuPerSku(input: {
     const totalAmazonFeesExvat =
       sfExvat + deliveryServicesExvat + advertisingAlloc + penaltiesAlloc + returnCreditAlloc;
 
-    const grossProfit = netSales + cogs;
+    const grossProfit = netSales + cogs + shippingCost + handlingCost;
     const grossMargin = netSales !== 0 ? grossProfit / netSales : 0;
     const netProfit = grossProfit + totalAmazonFeesExvat;
     const netMargin = netSales !== 0 ? netProfit / netSales : 0;
@@ -1102,6 +1109,8 @@ export function computeTemuPerSku(input: {
       promoRebates: 0,
 
       cogs: round2(cogs),
+      shippingCost: round2(shippingCost),
+      handlingCost: round2(handlingCost),
       sellingFeesExvat: round2(sfExvat),
       fbaFeesExvat: 0,
       otherTxFeesExvat: 0,

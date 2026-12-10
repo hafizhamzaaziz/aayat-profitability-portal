@@ -36,7 +36,8 @@ function decodeIdentifier(identifier: string | null) {
 }
 
 function keyFor(row: RawMetric) {
-  return `${decodeIdentifier(row.asin)}::${row.product_name.trim().toLowerCase()}`;
+  const id = decodeIdentifier(row.asin);
+  return id || `name:${row.product_name.trim().toLowerCase()}`;
 }
 
 function dedupeByKey(rows: RawMetric[]) {

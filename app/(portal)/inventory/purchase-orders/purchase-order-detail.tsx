@@ -18,7 +18,7 @@ import {
 } from "../actions";
 import { inventoryHref } from "../_components/inventory-shell";
 import { LineEditor, newLine, type EditableLine } from "../_components/line-editor";
-import { Card, DocStatus, Field, Modal, Notice, btn, fmtDec, fmtInt, input, inputSm, td, th, useMoney } from "../_components/ui";
+import { Card, DocStatus, Field, Modal, Notice, LinkedProduct, btn, fmtDec, fmtInt, input, inputSm, td, th, useMoney } from "../_components/ui";
 
 const FLOW: PurchaseOrderStatus[] = ["draft", "ordered", "in_production", "shipped", "partially_received", "received", "closed"];
 const EDITABLE_LINES = new Set(["draft", "ordered", "in_production"]);
@@ -245,8 +245,7 @@ export default function PurchaseOrderDetailView({ po, workspace, accountId, canE
                 {po.items.map((it) => (
                   <tr key={it.id} className="border-t border-slate-100">
                     <td className={td()}>
-                      <span className="block font-medium">{it.sku}</span>
-                      <span className="block text-xs text-slate-500">{it.productName}</span>
+                      <LinkedProduct sku={workspace.skus.find((s) => s.mappingId === it.mappingId)} fallbackName={it.productName} fallbackSku={it.sku} />
                     </td>
                     <td className={td("text-right")}>{fmtInt(it.orderedUnits)}</td>
                     <td className={td("text-right")}>{fmtInt(it.receivedUnits)}</td>
@@ -300,7 +299,7 @@ export default function PurchaseOrderDetailView({ po, workspace, accountId, canE
                   const diff = l.currentCogs == null ? null : l.landedUnitCost - l.currentCogs;
                   return (
                     <tr key={l.id} className="border-t border-slate-100">
-                      <td className={td()}><span className="font-medium">{l.sku}</span><span className="block text-xs text-slate-500">{l.productName}</span></td>
+                      <td className={td()}><LinkedProduct sku={workspace.skus.find((s) => s.mappingId === l.mappingId)} fallbackName={l.productName} fallbackSku={l.sku} /></td>
                       <td className={td("text-right")}>{money(l.unitCost)}</td>
                       <td className={td("text-right")}>{money(l.perUnitExtra)}</td>
                       <td className={td("text-right font-semibold")}>{money(l.landedUnitCost)}</td>
@@ -401,7 +400,7 @@ function ApplyCogsButton({ onApply, disabled, applied }: { onApply: (effectiveFr
         {applied ? "Re-apply to COGS" : "Apply landed cost to COGS"}
       </button>
       {open ? (
-        <Modal title="Apply landed cost to COGS" onClose={() => setOpen(false)}>
+        <Modal title="Apply landed cost to COGS" onClose={() => setOpen(false)} dirty>
           <p className="text-sm text-slate-600">A new COGS version will be recorded for every SKU on this order, effective from the date below. Reports from that date onward will be recalculated.</p>
           <Field label="Effective from" className="mt-3">
             <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={input} />
@@ -437,7 +436,7 @@ function ReceiveModal({ po, workspace, accountId, onClose, onDone, onError }: { 
   }
 
   return (
-    <Modal title={`Receive stock — ${po.poNumber}`} onClose={onClose} wide>
+    <Modal title={`Receive stock — ${po.poNumber}`} onClose={onClose} wide dirty>
       <div className="grid gap-3 md:grid-cols-3">
         <Field label="Received on"><input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={input} /></Field>
         <Field label="Into warehouse">
@@ -465,7 +464,7 @@ function ReceiveModal({ po, workspace, accountId, onClose, onDone, onError }: { 
             const now = Number(qty[i.id]) || 0;
             return (
               <tr key={i.id} className="border-t border-slate-100">
-                <td className={td()}><span className="font-medium">{i.sku}</span><span className="block text-xs text-slate-500">{i.productName}</span></td>
+                <td className={td()}><LinkedProduct sku={workspace.skus.find((s) => s.mappingId === i.mappingId)} fallbackName={i.productName} fallbackSku={i.sku} /></td>
                 <td className={td("text-right")}>{fmtInt(i.orderedUnits)}</td>
                 <td className={td("text-right")}>{fmtInt(i.receivedUnits)}</td>
                 <td className={td("text-right")}>{fmtInt(outstanding)}</td>

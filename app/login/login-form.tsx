@@ -4,14 +4,37 @@ import { useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 
+function formatSignInError(err: unknown): string {
+  if (!err) return "Sign-in failed. Please try again.";
+  if (typeof err === "object" && err !== null) {
+    const o = err as { message?: unknown; code?: unknown; status?: unknown; name?: unknown };
+    const message = typeof o.message === "string" ? o.message.trim() : "";
+    if (message && message !== "{}" && message !== "[object Object]") return message;
+    if (o.code === "unexpected_failure" || o.status === 502 || o.status === 503 || o.status === 504) {
+      return "Sign-in service is temporarily unavailable. Wait a minute and try again.";
+    }
+  }
+  if (err instanceof Error) {
+    const message = err.message.trim();
+    if (message && message !== "{}" && message !== "[object Object]") return message;
+  }
+  if (typeof err === "string" && err.trim() && err.trim() !== "{}") return err.trim();
+  return "Sign-in service is temporarily unavailable. Wait a minute and try again.";
+}
+
 export default function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const nextPath = searchParams.get("next") || "/dashboard";
+  const authTimeoutHint = searchParams.get("reason") === "auth_timeout";
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(
+    authTimeoutHint
+      ? "The portal was slow to reach the sign-in service. Please try again."
+      : null
+  );
   const [loading, setLoading] = useState(false);
 
   const onSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -21,20 +44,34 @@ export default function LoginForm() {
 
     try {
       const supabase = createClient();
-      const { error: signInError } = await supabase.auth.signInWithPassword({
-        email,
-        password,
-      });
+      // Free Nano can take 20–40s after Disk IO recovery / cold restart.
+      // Fail after that so the UI still surfaces a clear message.
+      const { error: signInError } = await Promise.race([
+        supabase.auth.signInWithPassword({ email, password }),
+        new Promise<{ data: null; error: { message: string; status: number } }>((resolve) =>
+          setTimeout(
+            () =>
+              resolve({
+                data: null,
+                error: {
+                  message: "Sign-in timed out. The database is busy — wait a minute and try again.",
+                  status: 504,
+                },
+              }),
+            45_000
+          )
+        ),
+      ]);
 
       if (signInError) {
-        setError(signInError.message);
+        setError(formatSignInError(signInError));
         return;
       }
 
       router.replace(nextPath);
       router.refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Login failed. Please try again.");
+      setError(formatSignInError(err));
     } finally {
       setLoading(false);
     }

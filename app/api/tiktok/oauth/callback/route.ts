@@ -83,7 +83,8 @@ export async function GET(request: NextRequest) {
   }
 
   // 2) Discover the authorized shop's cipher (required for all order calls).
-  let shop: TiktokConnectionShop | null = null;
+  // Fail closed: without cipher, order/finance APIs always 400 with code 106013.
+  let shop: TiktokConnectionShop;
   try {
     const nowSec = Math.floor(Date.now() / 1000);
     const expSec = tokens.access_token_expire_in;
@@ -96,13 +97,22 @@ export async function GET(request: NextRequest) {
     const picked =
       shops.find((s) => (s.region || "").toUpperCase() === (tokens.seller_base_region || "").toUpperCase()) ||
       shops[0];
-    if (picked) {
-      shop = { cipher: picked.cipher, id: picked.id, name: picked.name, region: picked.region };
+    if (!picked?.cipher) {
+      return publicRedirect(
+        "TikTok connected but no shop cipher was returned. In Partner Center enable scope “Shop Authorized Information” (seller.authorization.info), then Reconnect.",
+        "error",
+        account.name
+      );
     }
+    shop = { cipher: picked.cipher, id: picked.id, name: picked.name, region: picked.region };
   } catch (err) {
-    // Don't fail the connection if shop discovery hiccups — it can be retried,
-    // but most order calls need the cipher, so surface it.
+    const detail = err instanceof Error ? err.message : String(err);
     console.warn("TikTok getAuthorizedShops failed at connect time:", err);
+    return publicRedirect(
+      `Could not load authorized shops (needed for shop_cipher). Enable Partner Center scope “Shop Authorized Information” (seller.authorization.info), then Reconnect. Detail: ${detail.slice(0, 280)}`,
+      "error",
+      account.name
+    );
   }
 
   // 3) Persist.
@@ -116,9 +126,8 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const shopLabel = shop?.name ? ` Shop: ${shop.name}.` : shop ? "" : " (Shop cipher not discovered — retry sync if order pulls fail.)";
   return publicRedirect(
-    `TikTok Shop connected for ${account.name}.${shopLabel}`,
+    `TikTok Shop connected for ${account.name}. Shop: ${shop.name || shop.id || "authorized"}.`,
     "ok",
     account.name
   );

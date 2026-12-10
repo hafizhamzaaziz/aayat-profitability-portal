@@ -256,7 +256,8 @@ function WeeklyPerformancePdf({ data, footerLogoDataUrl }: { data: Input; footer
         {data.sections.map((section) => {
           const prevByKey = new Map<string, Metric>();
           for (const row of section.previousRows) {
-            prevByKey.set(`${row.product_name.toLowerCase()}|${decodeIdentifier(row.asin)}`, row);
+            const id = decodeIdentifier(row.asin);
+            prevByKey.set(id || `name:${row.product_name.trim().toLowerCase()}`, row);
           }
           const idLabel = section.platform === "amazon" ? "ASIN" : "Goods ID";
 
@@ -286,7 +287,7 @@ function WeeklyPerformancePdf({ data, footerLogoDataUrl }: { data: Input; footer
                   const identifier = decodeIdentifier(row.asin);
                   const acos = row.ppc_spend && row.ppc_sales ? (row.ppc_spend / row.ppc_sales) * 100 : null;
                   const tacos = row.ppc_spend && row.total_sales ? (row.ppc_spend / row.total_sales) * 100 : null;
-                  const prev = prevByKey.get(`${row.product_name.toLowerCase()}|${identifier}`);
+                  const prev = prevByKey.get(identifier || `name:${row.product_name.trim().toLowerCase()}`);
                   const prevAcos = prev?.ppc_spend && prev?.ppc_sales ? (prev.ppc_spend / prev.ppc_sales) * 100 : null;
                   const prevTacos = prev?.ppc_spend && prev?.total_sales ? (prev.ppc_spend / prev.total_sales) * 100 : null;
                   const spend = comparisonMeta(row.ppc_spend, prev?.ppc_spend ?? null, "lower_better", (value) => value.toFixed(2));

@@ -8,8 +8,18 @@ export type StockCountRow = {
   carton: string | null;
 };
 
+/** One product after duplicate rows are merged. Repeated cartons become separate 3PL lots. */
+export type MergedStockCount = {
+  mappingId: string;
+  label: string;
+  fbaUnits: number;
+  warehouseUnits: number;
+  /** Null when the file did not split this SKU by carton. */
+  cartons: Array<{ name: string; units: number }> | null;
+};
+
 export type StockCountDedupe = {
-  rows: StockCountRow[];
+  rows: MergedStockCount[];
   mergedLabels: string[];
   error: string | null;
 };
@@ -20,8 +30,10 @@ function cartonValue(value: string | null): string | null {
 }
 
 /**
- * One row per product for a stock take. Identical repeats keep the last row.
- * Different FBA, 3PL, or carton values stop the upload — nothing is saved.
+ * One product per stock take.
+ * Identical repeats keep the last row.
+ * The same SKU on several rows with different carton names is one product split across cartons.
+ * Different FBA totals, or the same carton with different 3PL units, stop the upload.
  */
 export function dedupeStockCountRows(rows: StockCountRow[]): StockCountDedupe {
   const order: string[] = [];
@@ -33,27 +45,69 @@ export function dedupeStockCountRows(rows: StockCountRow[]): StockCountDedupe {
     groups.set(row.mappingId, list);
   }
 
-  const kept: StockCountRow[] = [];
+  const kept: MergedStockCount[] = [];
   const mergedLabels: string[] = [];
   const conflicts: string[] = [];
   for (const id of order) {
     const list = groups.get(id) || [];
     const last = list[list.length - 1];
     if (!last) continue;
-    if (list.length === 1) {
-      kept.push({ ...last, carton: cartonValue(last.carton) });
-      continue;
-    }
-    const fba = new Set(list.map((row) => row.fbaUnits));
-    const warehouse = new Set(list.map((row) => row.warehouseUnits));
-    const cartons = new Set(list.map((row) => cartonValue(row.carton)));
     const label = last.label || id;
-    if (fba.size > 1 || warehouse.size > 1 || cartons.size > 1) {
+    const fbaValues = new Set(list.map((row) => row.fbaUnits));
+    if (fbaValues.size > 1) {
       conflicts.push(label);
       continue;
     }
-    kept.push({ ...last, carton: cartonValue(last.carton) });
-    mergedLabels.push(...list.map((row) => row.label || label));
+
+    const named = list.filter((row) => cartonValue(row.carton));
+    const blank = list.filter((row) => !cartonValue(row.carton));
+    if (named.length && blank.length) {
+      conflicts.push(label);
+      continue;
+    }
+
+    if (!named.length) {
+      const warehouse = new Set(blank.map((row) => row.warehouseUnits));
+      if (warehouse.size > 1) {
+        conflicts.push(label);
+        continue;
+      }
+      if (blank.length > 1) mergedLabels.push(...blank.map((row) => row.label || label));
+      kept.push({
+        mappingId: id,
+        label,
+        fbaUnits: last.fbaUnits,
+        warehouseUnits: last.warehouseUnits,
+        cartons: null,
+      });
+      continue;
+    }
+
+    const byCarton = new Map<string, { name: string; units: number }>();
+    let conflict = false;
+    for (const row of named) {
+      const name = cartonValue(row.carton)!;
+      const key = name.toLowerCase();
+      const prev = byCarton.get(key);
+      if (prev && prev.units !== row.warehouseUnits) {
+        conflict = true;
+        break;
+      }
+      if (prev) mergedLabels.push(row.label || label);
+      byCarton.set(key, { name, units: row.warehouseUnits });
+    }
+    if (conflict) {
+      conflicts.push(label);
+      continue;
+    }
+    const cartons = [...byCarton.values()];
+    kept.push({
+      mappingId: id,
+      label,
+      fbaUnits: last.fbaUnits,
+      warehouseUnits: cartons.reduce((sum, carton) => sum + carton.units, 0),
+      cartons,
+    });
   }
 
   if (conflicts.length) {

@@ -1,12 +1,14 @@
 "use client";
 
-import { useMemo, useState, useTransition } from "react";
+import { useMemo, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import type { InventoryWorkspace } from "@/lib/inventory/workspace";
+import { buildSkuIndex, displaySku, downloadExcelTemplate, readTableFile } from "@/lib/inventory/spreadsheet";
 import { addDays, formatUkDate } from "@/lib/utils/date";
 import { bulkSetDailySalesWarehouse, deleteDailySale, resyncDailySalesFromAmazon, saveDailySales, type DailySaleInput } from "../actions";
 import { inventoryHref } from "../_components/inventory-shell";
-import { Card, EmptyState, Field, Kpi, Modal, Notice, SkuPicker, btn, fmtInt, input, inputSm, td, th } from "../_components/ui";
+import { Card, EmptyState, Field, Kpi, Modal, Notice, SkuPicker, SortHeader, BusyOverlay, ProductCell, btn, fmtInt, input, inputSm, td, th } from "../_components/ui";
+import { startPortalBusy } from "@/components/ui/navigation-busy";
 
 export type DailySaleRow = {
   id: string;
@@ -51,6 +53,9 @@ export default function DailySalesWorkspace({ workspace, accountId, canEdit, row
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<DailySaleRow | null>(null);
   const [group, setGroup] = useState<"rows" | "day">("rows");
+  const [rowSort, setRowSort] = useState<{ key: "date" | "product" | "channel" | "warehouse" | "sold" | "returns" | "collected" | "notes"; dir: "asc" | "desc" }>({ key: "date", dir: "desc" });
+  const [daySort, setDaySort] = useState<{ key: "date" | "fba" | "fbm" | "temu" | "tiktok" | "total" | "returns" | "rows"; dir: "asc" | "desc" }>({ key: "date", dir: "desc" });
+  const fileRef = useRef<HTMLInputElement>(null);
 
   const skuById = useMemo(() => new Map(workspace.skus.map((s) => [s.mappingId, s])), [workspace.skus]);
   const warehouseName = useMemo(() => new Map(workspace.warehouses.map((w) => [w.id, w.name])), [workspace.warehouses]);
@@ -68,6 +73,39 @@ export default function DailySalesWorkspace({ workspace, accountId, canEdit, row
       return true;
     });
   }, [rows, channel, warehouseFilter, skuFilter, search, skuById]);
+
+  const sortedRows = useMemo(() => {
+    const dir = rowSort.dir === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      const sa = skuById.get(a.mappingId);
+      const sb = skuById.get(b.mappingId);
+      const pick = (r: DailySaleRow, name: string) => {
+        const ch = channelOf(r);
+        switch (rowSort.key) {
+          case "date":
+            return r.saleDate;
+          case "product":
+            return name.toLowerCase();
+          case "channel":
+            return CHANNEL_LABEL[ch];
+          case "warehouse":
+            return ch === "fba" ? "Amazon" : r.warehouseId ? warehouseName.get(r.warehouseId) || "" : "";
+          case "sold":
+            return r.soldUnits;
+          case "returns":
+            return r.returnsUnits;
+          case "collected":
+            return r.collectedUnits;
+          case "notes":
+            return r.notes || "";
+        }
+      };
+      const av = pick(a, sa?.productName || "");
+      const bv = pick(b, sb?.productName || "");
+      if (typeof av === "number" && typeof bv === "number") return (av - bv) * dir;
+      return String(av).localeCompare(String(bv)) * dir;
+    });
+  }, [filtered, rowSort, skuById, warehouseName]);
 
   const totals = useMemo(() => {
     const t: Record<ChannelKey, number> = { fba: 0, fbm: 0, temu: 0, tiktok: 0 };
@@ -89,11 +127,23 @@ export default function DailySalesWorkspace({ workspace, accountId, canEdit, row
       d.rows += 1;
       m.set(r.saleDate, d);
     }
-    return Array.from(m.entries()).sort((a, b) => (a[0] < b[0] ? 1 : -1));
-  }, [filtered]);
+    return Array.from(m.entries()).sort((a, b) => {
+      const dir = daySort.dir === "asc" ? 1 : -1;
+      const pick = (d: string, v: { fba: number; fbm: number; temu: number; tiktok: number; returns: number; rows: number }) => {
+        if (daySort.key === "date") return d;
+        if (daySort.key === "total") return v.fba + v.fbm + v.temu + v.tiktok;
+        return v[daySort.key];
+      };
+      const av = pick(a[0], a[1]);
+      const bv = pick(b[0], b[1]);
+      if (typeof av === "number" && typeof bv === "number") return (av - bv) * dir;
+      return String(av).localeCompare(String(bv)) * dir;
+    });
+  }, [filtered, daySort]);
 
   function applyRange(next: { from: string; to: string }) {
     setRange(next);
+    startPortalBusy("Loading…");
     router.push(inventoryHref("/inventory/daily-sales", accountId, { from: next.from, to: next.to }));
   }
 
@@ -133,17 +183,127 @@ export default function DailySalesWorkspace({ workspace, accountId, canEdit, row
     });
   }
 
-  function exportCsv() {
-    const head = ["Date", "Product", "SKU", "Channel", "Warehouse", "Sold", "Returns", "Collected", "Notes", "Source"];
-    const lines = filtered.map((r) => {
-      const s = skuById.get(r.mappingId);
-      return [r.saleDate, s?.productName || "", s?.amazonSku || s?.temuSkuId || s?.tiktokSku || "", CHANNEL_LABEL[channelOf(r)], r.warehouseId ? warehouseName.get(r.warehouseId) || "" : "", r.soldUnits, r.returnsUnits, r.collectedUnits, r.notes || "", r.source];
+  function exportSheet() {
+    const skuList = workspace.skus.map((s) => displaySku(s)).filter(Boolean);
+    const warehouseList = workspace.warehouses.map((w) => w.name);
+    const channelList = Object.values(CHANNEL_LABEL);
+    void downloadExcelTemplate(`daily-sales-${range.from}_${range.to}.xlsx`, {
+      sheetName: "Daily sales",
+      columns: [
+        { header: "Date", width: 12 },
+        { header: "SKU", width: 22, listKey: "skus" },
+        { header: "Product", width: 28 },
+        { header: "Channel", width: 14, listKey: "channels" },
+        { header: "Warehouse", width: 16, listKey: "warehouses" },
+        { header: "Sold", width: 10 },
+        { header: "Returns", width: 10 },
+        { header: "Notes", width: 24 },
+      ],
+      lists: { skus: skuList, channels: channelList, warehouses: warehouseList },
+      rows: filtered.map((r) => {
+        const s = skuById.get(r.mappingId);
+        return [
+          r.saleDate,
+          s ? displaySku(s) : "",
+          s?.productName || "",
+          CHANNEL_LABEL[channelOf(r)],
+          r.warehouseId ? warehouseName.get(r.warehouseId) || "" : "",
+          r.soldUnits,
+          r.returnsUnits,
+          r.notes || "",
+        ];
+      }),
+      blankRows: 10,
     });
-    const csv = [head, ...lines].map((row) => row.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
-    a.download = `daily-sales-${range.from}_${range.to}.csv`;
-    a.click();
+  }
+
+  function downloadTemplate() {
+    const skuList = workspace.skus.map((s) => displaySku(s)).filter(Boolean);
+    const warehouseList = workspace.warehouses.map((w) => w.name);
+    const channelList = Object.values(CHANNEL_LABEL);
+    void downloadExcelTemplate("daily-sales-template.xlsx", {
+      sheetName: "Daily sales",
+      columns: [
+        { header: "Date", width: 12 },
+        { header: "SKU", width: 22, listKey: "skus" },
+        { header: "Channel", width: 14, listKey: "channels" },
+        { header: "Warehouse", width: 16, listKey: "warehouses" },
+        { header: "Sold", width: 10 },
+        { header: "Returns", width: 10 },
+        { header: "Notes", width: 24 },
+      ],
+      lists: { skus: skuList, channels: channelList, warehouses: warehouseList },
+      rows: [[workspace.today, skuList[0] || "", "Temu", warehouseList[0] || "Sportive", 1, 0, ""]],
+      blankRows: 40,
+    });
+  }
+
+  async function uploadCsv(file: File) {
+    const lines = await readTableFile(file);
+    if (lines.length < 2) {
+      setNotice({ kind: "error", text: "File needs a header and data rows." });
+      return;
+    }
+    const header = lines[0].map((h) => h.toLowerCase());
+    const dateIdx = header.findIndex((h) => h === "date" || h.includes("sale"));
+    const skuIdx = header.findIndex((h) => h === "sku" || h.includes("amazon"));
+    const chIdx = header.findIndex((h) => h.includes("channel") || h.includes("platform"));
+    const whIdx = header.findIndex((h) => h.includes("warehouse"));
+    const soldIdx = header.findIndex((h) => h === "sold" || h.includes("sold") || h.includes("units"));
+    const retIdx = header.findIndex((h) => h.includes("return"));
+    const notesIdx = header.findIndex((h) => h.includes("note"));
+    if (dateIdx < 0 || soldIdx < 0 || skuIdx < 0) {
+      setNotice({ kind: "error", text: "Need Date, SKU, and Sold columns. Download the Excel template and use the dropdowns." });
+      return;
+    }
+    const skuIndex = buildSkuIndex(workspace.skus);
+    const whByName = new Map(workspace.warehouses.map((w) => [w.name.trim().toLowerCase(), w.id]));
+    const parseChannel = (raw: string): { platform: "amazon" | "temu" | "tiktok"; channel: "fba" | "fbm" | null } => {
+      const v = raw.trim().toLowerCase();
+      if (v.includes("tiktok")) return { platform: "tiktok", channel: null };
+      if (v.includes("temu")) return { platform: "temu", channel: null };
+      if (v.includes("fbm")) return { platform: "amazon", channel: "fbm" };
+      if (v.includes("fba") || v.includes("amazon")) return { platform: "amazon", channel: "fba" };
+      return { platform: "temu", channel: null };
+    };
+    const payload: DailySaleInput[] = [];
+    const missing: string[] = [];
+    for (const cols of lines.slice(1)) {
+      const date = cols[dateIdx] || "";
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+      const sku = cols[skuIdx] || "";
+      const mappingId = skuIndex.get(sku.trim().toUpperCase()) || "";
+      if (!mappingId) {
+        missing.push(sku || date);
+        continue;
+      }
+      const sold = Number(cols[soldIdx]);
+      if (!Number.isFinite(sold) || sold < 0) continue;
+      const ch = parseChannel(chIdx >= 0 ? cols[chIdx] : "Temu");
+      const whName = whIdx >= 0 ? cols[whIdx] : "";
+      const returnsUnits = retIdx >= 0 ? Math.max(0, Number(cols[retIdx]) || 0) : 0;
+      payload.push({
+        mappingId,
+        saleDate: date,
+        platform: ch.platform,
+        channel: ch.channel,
+        warehouseId: whName ? whByName.get(whName.toLowerCase()) || workspace.defaultWarehouseId : workspace.defaultWarehouseId,
+        soldUnits: sold,
+        returnsUnits,
+        collectedUnits: Math.max(0, sold - returnsUnits),
+        notes: notesIdx >= 0 ? cols[notesIdx] || null : null,
+      });
+    }
+    if (!payload.length) {
+      setNotice({ kind: "error", text: missing.length ? `No matching SKUs (${missing.slice(0, 5).join(", ")})` : "No valid rows." });
+      return;
+    }
+    startTransition(async () => {
+      const res = await saveDailySales(accountId, payload);
+      if (!res.ok) setNotice({ kind: "error", text: res.error });
+      else setNotice({ kind: "ok", text: `Uploaded ${res.data?.saved} daily sales row(s).${missing.length ? ` Skipped ${missing.length}.` : ""}` });
+      router.refresh();
+    });
   }
 
   const pdfParams = new URLSearchParams({ accountId, from: range.from, to: range.to });
@@ -154,6 +314,7 @@ export default function DailySalesWorkspace({ workspace, accountId, canEdit, row
 
   return (
     <div className="space-y-4">
+      <BusyOverlay show={pending} label="Updating daily sales…" />
       {notice ? <Notice kind={notice.kind}>{notice.text}</Notice> : null}
 
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
@@ -168,10 +329,13 @@ export default function DailySalesWorkspace({ workspace, accountId, canEdit, row
       <Card
         actions={
           <>
-            <button type="button" className={btn.small} onClick={exportCsv}>CSV</button>
+            <button type="button" className={btn.small} onClick={downloadTemplate}>Template</button>
+            <button type="button" className={btn.small} onClick={exportSheet}>Download Excel</button>
+            {canEdit ? <button type="button" className={btn.small} onClick={() => fileRef.current?.click()} disabled={pending}>Upload</button> : null}
             <a className={btn.small} href={`/api/inventory/daily-sales/pdf?${pdfParams.toString()}`} target="_blank" rel="noreferrer">PDF</a>
             {canEdit ? <button type="button" className={btn.small} onClick={resync} disabled={pending}>Re-sync Amazon rows</button> : null}
             {canEdit ? <button type="button" className={btn.smallPrimary} onClick={() => setAdding(true)}>Log sales</button> : null}
+            <input ref={fileRef} type="file" accept=".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void uploadCsv(f); }} />
           </>
         }
       >
@@ -179,11 +343,13 @@ export default function DailySalesWorkspace({ workspace, accountId, canEdit, row
           <Field label="From"><input type="date" value={range.from} onChange={(e) => setRange({ ...range, from: e.target.value })} onBlur={() => applyRange(range)} className={input} /></Field>
           <Field label="To"><input type="date" value={range.to} onChange={(e) => setRange({ ...range, to: e.target.value })} onBlur={() => applyRange(range)} className={input} /></Field>
           <Field label="Quick range">
-            <div className="flex gap-1">
+            <div className="flex flex-wrap gap-1">
+              <button type="button" className={btn.small} onClick={() => { const y = addDays(workspace.today, -1); applyRange({ from: y, to: y }); }}>Yesterday</button>
               {[7, 14, 30, 90].map((d) => (
                 <button key={d} type="button" className={btn.small} onClick={() => applyRange({ from: addDays(workspace.today, -(d - 1)), to: workspace.today })}>{d}d</button>
               ))}
             </div>
+            <span className="mt-1 block text-[11px] text-slate-500">Amazon sync writes both FBA and FBM rows for the range.</span>
           </Field>
           <Field label="Channel">
             <select value={channel} onChange={(e) => setChannel(e.target.value as "" | ChannelKey)} className={input}>
@@ -228,7 +394,16 @@ export default function DailySalesWorkspace({ workspace, accountId, canEdit, row
           byDay.length === 0 ? <EmptyState>No sales in this range.</EmptyState> : (
             <div className="overflow-x-auto">
               <table className="min-w-full text-sm">
-                <thead><tr className="bg-slate-50"><th className={th()}>Date</th><th className={th("text-right")}>FBA</th><th className={th("text-right")}>FBM</th><th className={th("text-right")}>Temu</th><th className={th("text-right")}>TikTok</th><th className={th("text-right")}>Total</th><th className={th("text-right")}>Returns</th><th className={th("text-right")}>Rows</th></tr></thead>
+                <thead><tr className="bg-slate-50">
+                  <SortHeader label="Date" active={daySort.key === "date"} dir={daySort.dir} onClick={() => setDaySort((s) => s.key === "date" ? { key: "date", dir: s.dir === "asc" ? "desc" : "asc" } : { key: "date", dir: "desc" })} />
+                  <SortHeader label="FBA" align="right" active={daySort.key === "fba"} dir={daySort.dir} onClick={() => setDaySort((s) => ({ key: "fba", dir: s.key === "fba" && s.dir === "desc" ? "asc" : "desc" }))} />
+                  <SortHeader label="FBM" align="right" active={daySort.key === "fbm"} dir={daySort.dir} onClick={() => setDaySort((s) => ({ key: "fbm", dir: s.key === "fbm" && s.dir === "desc" ? "asc" : "desc" }))} />
+                  <SortHeader label="Temu" align="right" active={daySort.key === "temu"} dir={daySort.dir} onClick={() => setDaySort((s) => ({ key: "temu", dir: s.key === "temu" && s.dir === "desc" ? "asc" : "desc" }))} />
+                  <SortHeader label="TikTok" align="right" active={daySort.key === "tiktok"} dir={daySort.dir} onClick={() => setDaySort((s) => ({ key: "tiktok", dir: s.key === "tiktok" && s.dir === "desc" ? "asc" : "desc" }))} />
+                  <SortHeader label="Total" align="right" active={daySort.key === "total"} dir={daySort.dir} onClick={() => setDaySort((s) => ({ key: "total", dir: s.key === "total" && s.dir === "desc" ? "asc" : "desc" }))} />
+                  <SortHeader label="Returns" align="right" active={daySort.key === "returns"} dir={daySort.dir} onClick={() => setDaySort((s) => ({ key: "returns", dir: s.key === "returns" && s.dir === "desc" ? "asc" : "desc" }))} />
+                  <SortHeader label="Rows" align="right" active={daySort.key === "rows"} dir={daySort.dir} onClick={() => setDaySort((s) => ({ key: "rows", dir: s.key === "rows" && s.dir === "desc" ? "asc" : "desc" }))} />
+                </tr></thead>
                 <tbody>
                   {byDay.map(([d, v]) => (
                     <tr key={d} className="border-t border-slate-100">
@@ -247,26 +422,26 @@ export default function DailySalesWorkspace({ workspace, accountId, canEdit, row
             </div>
           )
         ) : filtered.length === 0 ? (
-          <EmptyState>No sales rows in this range. Amazon rows appear after the hourly sync; log Temu / TikTok dispatches with “Log sales”.</EmptyState>
+          <EmptyState>No sales rows in this range. Amazon rows appear after a manual Sync in Settings; log Temu / TikTok dispatches with “Log sales”.</EmptyState>
         ) : (
           <div className="overflow-x-auto">
             <table className="min-w-full text-sm">
               <thead>
                 <tr className="bg-slate-50">
                   {canEdit ? <th className={th("w-8")}><input type="checkbox" checked={selected.size > 0 && selected.size === filtered.filter((r) => channelOf(r) !== "fba").length} onChange={(e) => toggleAll(e.target.checked)} /></th> : null}
-                  <th className={th()}>Date</th>
-                  <th className={th()}>Product</th>
-                  <th className={th()}>Channel</th>
-                  <th className={th()}>Warehouse</th>
-                  <th className={th("text-right")}>Sold</th>
-                  <th className={th("text-right")}>Returns</th>
-                  <th className={th("text-right")}>Collected</th>
-                  <th className={th()}>Notes</th>
+                  <SortHeader label="Date" active={rowSort.key === "date"} dir={rowSort.dir} onClick={() => setRowSort((s) => ({ key: "date", dir: s.key === "date" && s.dir === "desc" ? "asc" : "desc" }))} />
+                  <SortHeader label="Product" active={rowSort.key === "product"} dir={rowSort.dir} onClick={() => setRowSort((s) => ({ key: "product", dir: s.key === "product" && s.dir === "asc" ? "desc" : "asc" }))} />
+                  <SortHeader label="Channel" active={rowSort.key === "channel"} dir={rowSort.dir} onClick={() => setRowSort((s) => ({ key: "channel", dir: s.key === "channel" && s.dir === "asc" ? "desc" : "asc" }))} />
+                  <SortHeader label="Warehouse" active={rowSort.key === "warehouse"} dir={rowSort.dir} onClick={() => setRowSort((s) => ({ key: "warehouse", dir: s.key === "warehouse" && s.dir === "asc" ? "desc" : "asc" }))} />
+                  <SortHeader label="Sold" align="right" active={rowSort.key === "sold"} dir={rowSort.dir} onClick={() => setRowSort((s) => ({ key: "sold", dir: s.key === "sold" && s.dir === "desc" ? "asc" : "desc" }))} />
+                  <SortHeader label="Returns" align="right" active={rowSort.key === "returns"} dir={rowSort.dir} onClick={() => setRowSort((s) => ({ key: "returns", dir: s.key === "returns" && s.dir === "desc" ? "asc" : "desc" }))} />
+                  <SortHeader label="Collected" align="right" active={rowSort.key === "collected"} dir={rowSort.dir} onClick={() => setRowSort((s) => ({ key: "collected", dir: s.key === "collected" && s.dir === "desc" ? "asc" : "desc" }))} />
+                  <SortHeader label="Notes" active={rowSort.key === "notes"} dir={rowSort.dir} onClick={() => setRowSort((s) => ({ key: "notes", dir: s.key === "notes" && s.dir === "asc" ? "desc" : "asc" }))} />
                   <th className={th()}></th>
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((r) => {
+                {sortedRows.map((r) => {
                   const s = skuById.get(r.mappingId);
                   const ch = channelOf(r);
                   const synced = r.source !== "manual";
@@ -275,8 +450,13 @@ export default function DailySalesWorkspace({ workspace, accountId, canEdit, row
                     <tr key={r.id} className="border-t border-slate-100">
                       {canEdit ? <td className={td()}>{ch !== "fba" ? <input type="checkbox" checked={selected.has(r.id)} onChange={(e) => { const n = new Set(selected); if (e.target.checked) n.add(r.id); else n.delete(r.id); setSelected(n); }} /> : null}</td> : null}
                       <td className={td("whitespace-nowrap")}>{formatUkDate(r.saleDate)}</td>
-                      <td className={td()}><span className="font-medium">{s?.productName || "Unknown SKU"}</span><span className="block text-xs text-slate-500">{s?.amazonSku || s?.temuSkuId || s?.tiktokSku || ""}</span></td>
-                      <td className={td()}><span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${CHANNEL_TONE[ch]}`}>{CHANNEL_LABEL[ch]}</span>{synced ? <span className="ml-1 text-[10px] uppercase tracking-wide text-slate-400">sync</span> : null}</td>
+                      <td className={td()}><ProductCell productName={s?.productName || "Unknown SKU"} amazonSku={s?.amazonSku} asin={s?.asin} temuSkuId={s?.temuSkuId} tiktokSku={s?.tiktokSku} /></td>
+                      <td className={td("whitespace-nowrap")}>
+                        <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                          <span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${CHANNEL_TONE[ch]}`}>{CHANNEL_LABEL[ch]}</span>
+                          {synced ? <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">sync</span> : null}
+                        </span>
+                      </td>
                       <td className={td()}>{ch === "fba" ? <span className="text-xs text-slate-400">Amazon</span> : r.warehouseId ? warehouseName.get(r.warehouseId) || "—" : <span className={`text-xs ${missingWh ? "font-semibold text-amber-700" : "text-slate-400"}`}>not set</span>}</td>
                       <td className={td("text-right font-medium")}>{fmtInt(r.soldUnits)}</td>
                       <td className={td("text-right")}>{r.returnsUnits ? fmtInt(r.returnsUnits) : <span className="text-slate-300">0</span>}</td>
@@ -351,7 +531,7 @@ function LogSalesModal({ workspace, accountId, onClose, onDone, onError }: { wor
   }
 
   return (
-    <Modal title="Log sales" onClose={onClose} wide>
+    <Modal title="Log sales" onClose={onClose} wide dirty>
       <div className="grid gap-3 md:grid-cols-3">
         <Field label="Date"><input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={input} /></Field>
         <Field label="Channel" hint={channel === "fba" || channel === "fbm" ? "Amazon rows normally arrive automatically — only add here if the sync is missing something." : undefined}>
@@ -422,7 +602,7 @@ function EditRowModal({ row, workspace, accountId, onClose, onDone, onError }: {
   }
 
   return (
-    <Modal title={`Edit · ${sku?.productName || "row"}`} onClose={onClose}>
+    <Modal title={`Edit · ${sku?.productName || "row"}`} onClose={onClose} dirty>
       {synced ? <Notice kind="info">This row is synced from Amazon. Units are rebuilt on every sync, so only the warehouse and notes stick.</Notice> : null}
       <div className="mt-3 grid grid-cols-2 gap-3">
         <Field label="Date"><input type="date" value={form.saleDate} onChange={(e) => setForm({ ...form, saleDate: e.target.value })} className={input} disabled={synced} /></Field>

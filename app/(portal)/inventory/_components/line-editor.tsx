@@ -4,7 +4,7 @@ import { useMemo } from "react";
 import { palletEstimate } from "@/lib/inventory/pallets";
 import type { PlannerRow } from "@/lib/inventory/planner";
 import type { PackProfileRef, SkuSummary } from "@/lib/inventory/workspace";
-import { SkuPicker, btn, fmtDec, fmtInt, inputSm, td, th } from "./ui";
+import { SkuPicker, ProductCell, btn, fmtDec, fmtInt, inputSm, isoCurrency, td, th } from "./ui";
 
 export type EditableLine = {
   key: string;
@@ -60,10 +60,27 @@ export function LineEditor({
   const packById = useMemo(() => new Map(packProfiles.map((p) => [p.id, p])), [packProfiles]);
   const skuById = useMemo(() => new Map(skus.map((s) => [s.mappingId, s])), [skus]);
   const rowById = useMemo(() => new Map(rows.map((r) => [r.mappingId, r])), [rows]);
-  const money = useMemo(() => new Intl.NumberFormat("en-GB", { style: "currency", currency: currency || "GBP" }), [currency]);
+  const money = useMemo(() => new Intl.NumberFormat("en-GB", { style: "currency", currency: isoCurrency(currency) }), [currency]);
 
   function update(key: string, patch: Partial<EditableLine>) {
     onChange(lines.map((l) => (l.key === key ? { ...l, ...patch } : l)));
+  }
+
+  function packOptionsFor(sku: SkuSummary | undefined) {
+    const linked = new Set(sku?.packProfileIds || []);
+    if (!linked.size) return packProfiles;
+    const preferred = packProfiles.filter((p) => linked.has(p.id));
+    // Linked cartons first; keep others available so a one-off carton can still be chosen.
+    const rest = packProfiles.filter((p) => !linked.has(p.id));
+    return [...preferred, ...rest];
+  }
+
+  function autofillPackId(sku: SkuSummary | undefined) {
+    if (!sku) return "";
+    if (sku.defaultPackProfileId) return sku.defaultPackProfileId;
+    if (sku.packProfileIds?.length === 1) return sku.packProfileIds[0];
+    if (sku.packProfileIds?.length) return sku.packProfileIds[0];
+    return "";
   }
 
   function pickSku(key: string, mappingId: string) {
@@ -72,7 +89,7 @@ export function LineEditor({
     const suggested = row ? (mode === "po" ? row.recommendedOrderUnits : row.recommendedFbaUnits) : 0;
     update(key, {
       mappingId,
-      packProfileId: sku?.defaultPackProfileId || "",
+      packProfileId: autofillPackId(sku),
       unitCost: mode === "po" && sku ? String(sku.unitCost || "") : "",
       units: suggested > 0 ? String(suggested) : "",
     });
@@ -122,10 +139,7 @@ export function LineEditor({
               <tr key={l.key} className="border-t border-slate-100">
                 <td className={td()}>
                   {l.id || disabled ? (
-                    <div>
-                      <span className="block font-medium text-slate-900">{sku ? sku.amazonSku || sku.temuSkuId || sku.tiktokSku : "—"}</span>
-                      <span className="block text-xs text-slate-500">{sku?.productName}</span>
-                    </div>
+                    <ProductCell productName={sku?.productName || "—"} amazonSku={sku?.amazonSku} asin={sku?.asin} temuSkuId={sku?.temuSkuId} tiktokSku={sku?.tiktokSku} />
                   ) : (
                     <SkuPicker options={skus.filter((s) => s.mappingId === l.mappingId || !usedIds.has(s.mappingId))} value={l.mappingId} onChange={(id) => pickSku(l.key, id)} />
                   )}
@@ -158,8 +172,9 @@ export function LineEditor({
                 <td className={td("w-44")}>
                   <select value={l.packProfileId} onChange={(e) => update(l.key, { packProfileId: e.target.value })} className={inputSm} disabled={disabled}>
                     <option value="">— none —</option>
-                    {packProfiles.map((p) => (
+                    {packOptionsFor(sku).map((p) => (
                       <option key={p.id} value={p.id}>
+                        {(sku?.packProfileIds || []).includes(p.id) ? "" : "· "}
                         {p.profileName} ({p.unitsPerBox}/ctn)
                       </option>
                     ))}

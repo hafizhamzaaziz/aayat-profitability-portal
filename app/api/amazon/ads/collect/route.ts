@@ -12,15 +12,8 @@ export const maxDuration = 300;
 /**
  * Poll + download + ingest outstanding Amazon Ads report jobs.
  *
- * Two callers:
- *   - The UI auto-polls POST /api/amazon/ads/collect { accountId } every few
- *     seconds after starting a sync, scoped to that account. Requires an
- *     admin/team portal session.
- *   - A Vercel cron hits GET /api/amazon/ads/collect (no accountId) to drain
- *     any pending jobs globally. Authenticated via the CRON_SECRET bearer
- *     token that Vercel injects, so it doesn't need a portal session.
- *
- * Idempotent and safe to call repeatedly — only advances 'requested' jobs.
+ * Only the UI may call this after a **manual** Ads Sync (POST with accountId).
+ * Automatic cron / GET collect is permanently disabled.
  */
 async function runForAccount(accountId: string) {
   const admin = createAdminClient();
@@ -56,26 +49,17 @@ export async function POST(request: NextRequest) {
 }
 
 /**
- * Cron entry point. Vercel cron requests must carry
- * `Authorization: Bearer ${CRON_SECRET}`.
+ * Former cron entry point — permanently disabled. Ads jobs only advance via
+ * POST from Settings after the user starts Ads Sync.
  */
 export async function GET(request: NextRequest) {
   const denied = requireCronAuth(request);
   if (denied) return denied;
 
-  const admin = createAdminClient();
-  try {
-    // Drain the oldest pending jobs across all accounts/batches. One cron
-    // tick processes up to maxToProcess reports; the next tick continues.
-    const result = await collectAdsSync({ supabase: admin, maxToProcess: 40 });
-    if (result.failed > 0 && result.completed === 0) {
-      return Response.json(result, { status: 503 });
-    }
-    return Response.json(result);
-  } catch (err) {
-    return Response.json(
-      { ok: false, error: err instanceof Error ? err.message : String(err) },
-      { status: 502 }
-    );
-  }
+  return Response.json({
+    ok: true,
+    paused: true,
+    disabled: true,
+    reason: "Automatic Amazon Ads collect cron is disabled. Use Ads Sync in Settings.",
+  });
 }

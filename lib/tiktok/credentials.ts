@@ -78,7 +78,7 @@ export async function loadTiktokClient(accountId: string): Promise<{
   const { data, error } = await admin
     .from("account_tiktok_credentials")
     .select(
-      "access_token_encrypted, access_token_expires_at, refresh_token_encrypted, shop_cipher, shop_name"
+      "access_token_encrypted, access_token_expires_at, refresh_token_encrypted, shop_cipher, shop_name, region"
     )
     .eq("account_id", accountId)
     .eq("provider", TIKTOK_PROVIDER)
@@ -95,15 +95,50 @@ export async function loadTiktokClient(accountId: string): Promise<{
     ? Math.floor(new Date(data.access_token_expires_at).getTime() / 1000)
     : 0;
 
+  let shopCipher = data.shop_cipher ? String(data.shop_cipher) : null;
+  let shopName = data.shop_name ? String(data.shop_name) : null;
+
+  // Older connects sometimes saved tokens without a cipher. Discover + backfill once.
+  if (!shopCipher) {
+    const probe = new TiktokShopClient({
+      accessToken,
+      accessTokenExpiresAtSec,
+      refreshToken,
+      shopCipher: null,
+      onTokensRefreshed: (tokens) => persistRotatedTokens(accountId, tokens),
+    });
+    const shops = await probe.getAuthorizedShops();
+    const region = String(data.region || "").toUpperCase();
+    const picked =
+      shops.find((s) => (s.region || "").toUpperCase() === region) || shops[0] || null;
+    if (!picked?.cipher) {
+      throw new Error(
+        "TikTok shop cipher is missing. Reconnect TikTok Shop in Settings so order sync can identify the shop."
+      );
+    }
+    shopCipher = picked.cipher;
+    shopName = picked.name || shopName;
+    await admin
+      .from("account_tiktok_credentials")
+      .update({
+        shop_cipher: picked.cipher,
+        shop_id: picked.id || null,
+        shop_name: picked.name || null,
+        region: picked.region || data.region || null,
+      })
+      .eq("account_id", accountId)
+      .eq("provider", TIKTOK_PROVIDER);
+  }
+
   const client = new TiktokShopClient({
     accessToken,
     accessTokenExpiresAtSec,
     refreshToken,
-    shopCipher: data.shop_cipher,
+    shopCipher,
     onTokensRefreshed: (tokens) => persistRotatedTokens(accountId, tokens),
   });
 
-  return { client, shopCipher: data.shop_cipher ?? null, shopName: data.shop_name ?? null };
+  return { client, shopCipher, shopName };
 }
 
 export async function updateTiktokSyncStatus(

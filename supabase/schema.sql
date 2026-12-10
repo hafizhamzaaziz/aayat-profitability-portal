@@ -38,9 +38,11 @@ create table if not exists public.accounts (
   assigned_team_id uuid references public.users(id) on delete set null,
   assigned_client_id uuid references public.users(id) on delete set null,
   logo_url text,
+  is_active boolean not null default true,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+alter table public.accounts add column if not exists is_active boolean not null default true;
 -- 2b) team-client mapping (multiple team members per client)
 create table if not exists public.client_team_members (
   id uuid primary key default gen_random_uuid(),
@@ -96,6 +98,9 @@ alter table public.account_amazon_credentials add column if not exists ads_profi
 -- (sellers) across every marketplace. We pin a single advertiser by name so
 -- the per-country profile map only contains that advertiser's profiles.
 alter table public.account_amazon_credentials add column if not exists ads_advertiser_name text;
+-- When the hourly job last claimed this account. Stamped at the start of a run
+-- so a timeout still rotates to the next seller.
+alter table public.account_amazon_credentials add column if not exists hourly_attempted_at timestamptz;
 
 -- TikTok Shop Open Platform (Partner API v2) credentials, one row per account.
 -- Separate from Amazon: different OAuth app, signing scheme and token lifecycle.
@@ -130,11 +135,15 @@ create table if not exists public.cogs (
   sku text not null,
   unit_cost numeric(12,2) not null,
   includes_vat boolean not null default false,
+  shipping_cost numeric(12,2) not null default 0,
+  handling_cost numeric(12,2) not null default 0,
   effective_from date not null default current_date,
   updated_at timestamptz not null default now(),
   unique(account_id, sku)
 );
 alter table public.cogs add column if not exists includes_vat boolean not null default false;
+alter table public.cogs add column if not exists shipping_cost numeric(12,2) not null default 0;
+alter table public.cogs add column if not exists handling_cost numeric(12,2) not null default 0;
 alter table public.cogs add column if not exists effective_from date not null default current_date;
 alter table public.cogs alter column effective_from set default current_date;
 
@@ -145,11 +154,15 @@ create table if not exists public.cogs_history (
   sku text not null,
   unit_cost numeric(12,2) not null,
   includes_vat boolean not null default false,
+  shipping_cost numeric(12,2) not null default 0,
+  handling_cost numeric(12,2) not null default 0,
   effective_from date not null default current_date,
   changed_by uuid references public.users(id) on delete set null,
   created_at timestamptz not null default now(),
   unique(account_id, sku, effective_from)
 );
+alter table public.cogs_history add column if not exists shipping_cost numeric(12,2) not null default 0;
+alter table public.cogs_history add column if not exists handling_cost numeric(12,2) not null default 0;
 alter table public.cogs_history alter column effective_from set default current_date;
 
 -- Cleanup legacy placeholder dates.
@@ -292,11 +305,14 @@ create table if not exists public.notifications (
   body text not null default '',
   level text not null default 'info' check (level in ('info','warning','error','success')),
   link text,
+  account_id uuid references public.accounts(id) on delete cascade,
   event_key text,
   read_at timestamptz,
   created_at timestamptz not null default now()
 );
 create unique index if not exists notifications_event_key_unique on public.notifications(event_key) where event_key is not null;
+alter table public.notifications add column if not exists account_id uuid references public.accounts(id) on delete cascade;
+create index if not exists notifications_user_account_created_idx on public.notifications(user_id, account_id, created_at desc);
 
 -- 9) inventory catalog and mappings
 create table if not exists public.sku_catalog (
@@ -375,6 +391,18 @@ create table if not exists public.inventory_levels (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   unique(account_id, sku_mapping_id, level_date)
+);
+
+-- 3PL split by carton (see migrations/20261207_inventory_level_cartons.sql).
+create table if not exists public.inventory_level_cartons (
+  id uuid primary key default gen_random_uuid(),
+  account_id uuid not null references public.accounts(id) on delete cascade,
+  sku_mapping_id uuid not null references public.sku_mappings(id) on delete cascade,
+  pack_profile_id uuid references public.pack_profiles(id) on delete set null,
+  level_date date not null,
+  warehouse_units integer not null default 0 check (warehouse_units >= 0),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
 );
 
 create table if not exists public.pack_profiles (
@@ -1213,6 +1241,8 @@ create table if not exists public.report_sku_breakdowns (
   promo_rebates numeric(14,2) not null default 0,
   net_sales numeric(14,2) not null default 0,
   cogs numeric(14,2) not null default 0,
+  shipping_cost numeric(14,2) not null default 0,
+  handling_cost numeric(14,2) not null default 0,
   selling_fees_exvat numeric(14,2) not null default 0,
   fba_fees_exvat numeric(14,2) not null default 0,
   other_tx_fees_exvat numeric(14,2) not null default 0,
@@ -1372,21 +1402,15 @@ to authenticated
 using (public.current_user_role() in ('admin', 'team'))
 with check (public.current_user_role() in ('admin', 'team'));
 
--- Audit triggers for the new tables
+-- Per-SKU and per-ad rows are rewritten on every Amazon sync. Auditing each
+-- row filled audit_events and exhausted the free disk budget. Keep the
+-- one-row-per-report ads meta audit only.
+DROP TRIGGER IF EXISTS audit_report_sku_breakdowns_changes ON public.report_sku_breakdowns;
+DROP TRIGGER IF EXISTS audit_report_ad_spend_changes ON public.report_ad_spend;
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'audit_report_sku_breakdowns_changes') THEN
-    CREATE TRIGGER audit_report_sku_breakdowns_changes
-    AFTER INSERT OR UPDATE OR DELETE ON public.report_sku_breakdowns
-    FOR EACH ROW EXECUTE FUNCTION public.log_audit_event();
-  END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'audit_report_ad_meta_changes') THEN
     CREATE TRIGGER audit_report_ad_meta_changes
     AFTER INSERT OR UPDATE OR DELETE ON public.report_ad_meta
-    FOR EACH ROW EXECUTE FUNCTION public.log_audit_event();
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'audit_report_ad_spend_changes') THEN
-    CREATE TRIGGER audit_report_ad_spend_changes
-    AFTER INSERT OR UPDATE OR DELETE ON public.report_ad_spend
     FOR EACH ROW EXECUTE FUNCTION public.log_audit_event();
   END IF;
 END $$;
@@ -1594,11 +1618,19 @@ create table if not exists public.amazon_dashboard_snapshots (
 );
 alter table public.amazon_dashboard_snapshots enable row level security;
 drop policy if exists "amazon_dashboard_snapshots_all" on public.amazon_dashboard_snapshots;
-create policy "amazon_dashboard_snapshots_all"
+drop policy if exists "amazon_dashboard_snapshots_select_authenticated" on public.amazon_dashboard_snapshots;
+create policy "amazon_dashboard_snapshots_select_authenticated"
+on public.amazon_dashboard_snapshots
+for select
+to authenticated
+using (true);
+drop policy if exists "amazon_dashboard_snapshots_modify_admin_team" on public.amazon_dashboard_snapshots;
+create policy "amazon_dashboard_snapshots_modify_admin_team"
 on public.amazon_dashboard_snapshots
 for all
-using (true)
-with check (true);
+to authenticated
+using (current_user_role() = any (array['admin'::user_role, 'team'::user_role]))
+with check (current_user_role() = any (array['admin'::user_role, 'team'::user_role]));
 
 
 
@@ -1668,6 +1700,19 @@ alter table public.sku_mappings
   add column if not exists default_pack_profile_id uuid references public.pack_profiles(id) on delete set null,
   add column if not exists velocity_override numeric(10,3),
   add column if not exists is_planned boolean not null default true;
+
+-- Many-to-many: one SKU can use several carton profiles; one carton can cover many SKUs.
+-- default_pack_profile_id on sku_mappings is still the carton used for planner/stock maths.
+create table if not exists public.sku_pack_profiles (
+  account_id uuid not null references public.accounts(id) on delete cascade,
+  sku_mapping_id uuid not null references public.sku_mappings(id) on delete cascade,
+  pack_profile_id uuid not null references public.pack_profiles(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (sku_mapping_id, pack_profile_id)
+);
+create index if not exists sku_pack_profiles_account_pack_idx
+  on public.sku_pack_profiles (account_id, pack_profile_id);
+alter table public.sku_pack_profiles enable row level security;
 
 -- Purchase orders to suppliers.
 create table if not exists public.purchase_orders (
@@ -1795,7 +1840,8 @@ create index if not exists inventory_movements_account_mapping_created_idx
 
 alter table public.inventory_levels
   add column if not exists source text not null default 'manual',
-  add column if not exists notes text;
+  add column if not exists notes text,
+  add column if not exists updated_by uuid references public.users(id) on delete set null;
 
 alter table public.inventory_daily_sales
   drop constraint if exists inventory_daily_sales_source_check;
@@ -2148,18 +2194,43 @@ as $$
       and (b.sku_mapping_id is null or mv.created_at > b.updated_at + interval '5 seconds')
     group by mv.sku_mapping_id
   ),
+  attributed as (
+    select
+      case
+        when link.sku_mapping_id is not null and link.sku_mapping_id <> d.sku_mapping_id then link.sku_mapping_id
+        else d.sku_mapping_id
+      end as sku_mapping_id,
+      d.platform,
+      d.channel,
+      d.sold_units,
+      d.returns_units,
+      d.sale_date
+    from public.inventory_daily_sales d
+    join public.sku_mappings sm on sm.id = d.sku_mapping_id
+    left join public.channel_sku_links link
+      on link.account_id = d.account_id
+     and link.platform = d.platform
+     and link.sku_mapping_id is not null
+     and upper(link.external_sku) = upper(
+       case
+         when d.platform = 'temu' then sm.temu_sku_id
+         when d.platform = 'tiktok' then sm.tiktok_seller_sku
+         else null
+       end
+     )
+    where d.account_id = p_account_id
+  ),
   sales as (
     select
-      d.sku_mapping_id,
-      sum(case when d.platform = 'amazon' and d.channel = 'fba' then 0 else d.sold_units end)::integer as sold_warehouse,
-      sum(case when d.platform = 'amazon' and d.channel = 'fba' then 0 else d.returns_units end)::integer as returned_warehouse,
-      sum(case when d.platform = 'amazon' and d.channel = 'fba' then d.sold_units else 0 end)::integer as sold_fba,
-      max(d.sale_date) as last_sale_date
-    from public.inventory_daily_sales d
-    left join baseline b on b.sku_mapping_id = d.sku_mapping_id
-    where d.account_id = p_account_id
-      and (b.sku_mapping_id is null or d.sale_date > b.level_date)
-    group by d.sku_mapping_id
+      a.sku_mapping_id,
+      sum(case when a.platform = 'amazon' and a.channel = 'fba' then 0 else a.sold_units end)::integer as sold_warehouse,
+      sum(case when a.platform = 'amazon' and a.channel = 'fba' then 0 else a.returns_units end)::integer as returned_warehouse,
+      sum(case when a.platform = 'amazon' and a.channel = 'fba' then a.sold_units else 0 end)::integer as sold_fba,
+      max(a.sale_date) as last_sale_date
+    from attributed a
+    left join baseline b on b.sku_mapping_id = a.sku_mapping_id
+    where b.sku_mapping_id is null or a.sale_date > b.level_date
+    group by a.sku_mapping_id
   )
   select
     m.id,
@@ -2454,10 +2525,374 @@ $$;
 
 revoke all on function ops.portal_cron_call(text) from public, anon, authenticated;
 
-select cron.unschedule(jobid) from cron.job where jobname in ('portal_amazon_hourly', 'portal_ads_collect', 'portal_keepalive');
--- SP-API finance/orders + Ads start + dashboard snapshots, every hour at :15 UTC
-select cron.schedule('portal_amazon_hourly', '15 * * * *', $$select ops.portal_cron_call('/api/amazon/hourly')$$);
--- Drain finished Ads report jobs, every hour at :35 UTC
-select cron.schedule('portal_ads_collect', '35 * * * *', $$select ops.portal_cron_call('/api/amazon/ads/collect')$$);
--- Weekly token keepalive, Monday 03:00 UTC
+select cron.unschedule(jobid) from cron.job where jobname in ('portal_amazon_hourly', 'portal_ads_collect', 'portal_keepalive', 'portal_task_due', 'portal_amazon_sync_worker');
+-- Automatic Amazon Finance / Ads / sync-worker crons permanently OFF (2026-11-26).
+-- Manual Settings → Sync kicks /api/amazon/sync/worker?manual=1 (self-chains until done).
+-- Manual Ads Sync uses POST /api/amazon/ads/collect from the UI only.
+-- Weekly SP-API developer keepalive only (not a data sync), Monday 03:00 UTC
 select cron.schedule('portal_keepalive', '0 3 * * 1', $$select ops.portal_cron_call('/api/amazon/keepalive')$$);
+-- Task deadline reminder, 07:00 UTC (morning in the UK)
+select cron.schedule('portal_task_due', '0 7 * * *', $$select ops.portal_cron_call('/api/tasks/due')$$);
+
+-- 2026-10-12 Temu / TikTok SKUs ticked onto one Amazon SKU (supabase/migrations/20261012_channel_sku_links.sql)
+create table if not exists public.channel_sku_links (
+  id uuid primary key default gen_random_uuid(),
+  account_id uuid not null references public.accounts(id) on delete cascade,
+  platform text not null check (platform in ('temu', 'tiktok')),
+  external_sku text not null,
+  sku_mapping_id uuid references public.sku_mappings(id) on delete set null,
+  temu_goods_id text,
+  label text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create unique index if not exists channel_sku_links_account_platform_sku_uidx
+  on public.channel_sku_links (account_id, platform, external_sku);
+create index if not exists channel_sku_links_mapping_idx
+  on public.channel_sku_links (sku_mapping_id) where sku_mapping_id is not null;
+alter table public.channel_sku_links enable row level security;
+drop policy if exists channel_sku_links_select_authenticated on public.channel_sku_links;
+create policy channel_sku_links_select_authenticated on public.channel_sku_links
+  for select to authenticated using (true);
+drop policy if exists channel_sku_links_modify_admin_team on public.channel_sku_links;
+create policy channel_sku_links_modify_admin_team on public.channel_sku_links
+  for all to authenticated
+  using (public.current_user_role() in ('admin', 'team'))
+  with check (public.current_user_role() in ('admin', 'team'));
+
+
+-- 2026-10-12 Faster inventory demand (supabase/migrations/20261012_inventory_demand_perf.sql)
+-- The demand query matched every sales row against every SKU with a string
+-- comparison, which timed out once an account had a full catalog. Match Amazon
+-- and Temu on their own keys instead.
+
+create or replace function public.inventory_demand_summary(p_account_id uuid)
+returns table (
+  sku_mapping_id uuid,
+  channel text,
+  units_7 numeric,
+  units_30 numeric,
+  units_90 numeric,
+  units_365 numeric,
+  first_sale_date date,
+  last_sale_date date
+)
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  with amazon_keys as (
+    select sm.id as sku_mapping_id,
+      upper(trim(replace(sm.amazon_sku, chr(160), ' '))) as sku_key
+    from public.sku_mappings sm
+    where sm.account_id = p_account_id
+      and nullif(trim(sm.amazon_sku), '') is not null
+  ),
+  temu_keys as (
+    select sm.id as sku_mapping_id,
+      upper(trim(replace(sm.temu_sku_id, chr(160), ' '))) as sku_key
+    from public.sku_mappings sm
+    where sm.account_id = p_account_id
+      and nullif(trim(sm.temu_sku_id), '') is not null
+  ),
+  facts as (
+    select
+      k.sku_mapping_id,
+      coalesce(f.channel, 'fbm') as channel,
+      f.sale_date,
+      f.qty
+    from public.inventory_sales_facts_cache f
+    join amazon_keys k
+      on k.sku_key = upper(trim(replace(coalesce(f.sku, ''), chr(160), ' ')))
+    where f.account_id = p_account_id
+      and lower(f.platform) like 'amazon%'
+      and f.qty > 0
+      and f.sale_date >= current_date - 366
+    union all
+    select
+      k.sku_mapping_id,
+      'temu',
+      f.sale_date,
+      f.qty
+    from public.inventory_sales_facts_cache f
+    join temu_keys k
+      on k.sku_key = upper(trim(replace(coalesce(f.sku, ''), chr(160), ' ')))
+    where f.account_id = p_account_id
+      and lower(f.platform) like 'temu%'
+      and f.qty > 0
+      and f.sale_date >= current_date - 366
+    union all
+    select d.sku_mapping_id, 'tiktok', d.sale_date, d.sold_units
+    from public.inventory_daily_sales d
+    where d.account_id = p_account_id
+      and d.platform = 'tiktok'
+      and d.sold_units > 0
+      and d.sale_date >= current_date - 366
+  )
+  select
+    sku_mapping_id,
+    channel,
+    sum(case when sale_date >= current_date - 7 and sale_date < current_date then qty else 0 end),
+    sum(case when sale_date >= current_date - 30 and sale_date < current_date then qty else 0 end),
+    sum(case when sale_date >= current_date - 90 and sale_date < current_date then qty else 0 end),
+    sum(case when sale_date >= current_date - 365 and sale_date < current_date then qty else 0 end),
+    min(sale_date),
+    max(sale_date)
+  from facts
+  group by sku_mapping_id, channel;
+$$;
+
+create or replace function public.inventory_daily_units(p_account_id uuid, p_days integer default 90)
+returns table (sku_mapping_id uuid, sale_date date, channel text, units numeric)
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  with amazon_keys as (
+    select sm.id,
+      upper(trim(replace(sm.amazon_sku, chr(160), ' '))) as sku_key
+    from public.sku_mappings sm
+    where sm.account_id = p_account_id
+      and nullif(trim(sm.amazon_sku), '') is not null
+  ),
+  temu_keys as (
+    select sm.id,
+      upper(trim(replace(sm.temu_sku_id, chr(160), ' '))) as sku_key
+    from public.sku_mappings sm
+    where sm.account_id = p_account_id
+      and nullif(trim(sm.temu_sku_id), '') is not null
+  )
+  select k.id,
+    f.sale_date,
+    coalesce(f.channel, 'fbm'),
+    sum(f.qty)
+  from public.inventory_sales_facts_cache f
+  join amazon_keys k
+    on k.sku_key = upper(trim(replace(coalesce(f.sku, ''), chr(160), ' ')))
+  where f.account_id = p_account_id
+    and lower(f.platform) like 'amazon%'
+    and f.qty > 0
+    and f.sale_date >= current_date - greatest(1, p_days)
+  group by k.id, f.sale_date, 3
+  union all
+  select k.id,
+    f.sale_date,
+    'temu',
+    sum(f.qty)
+  from public.inventory_sales_facts_cache f
+  join temu_keys k
+    on k.sku_key = upper(trim(replace(coalesce(f.sku, ''), chr(160), ' ')))
+  where f.account_id = p_account_id
+    and lower(f.platform) like 'temu%'
+    and f.qty > 0
+    and f.sale_date >= current_date - greatest(1, p_days)
+  group by k.id, f.sale_date
+  union all
+  select d.sku_mapping_id, d.sale_date, 'tiktok', sum(d.sold_units)
+  from public.inventory_daily_sales d
+  where d.account_id = p_account_id
+    and d.platform = 'tiktok'
+    and d.sold_units > 0
+    and d.sale_date >= current_date - greatest(1, p_days)
+  group by d.sku_mapping_id, d.sale_date;
+$$;
+
+-- 2026-10-24 Tasks
+-- Tasks for the selected seller account. One assignee, a deadline, a status,
+-- and a notes thread. Clients only see tasks assigned to them.
+
+create or replace function public.user_can_manage_account(p_account_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select public.current_user_role() = 'admin'
+    or (
+      public.current_user_role() = 'team'
+      and (
+        exists (
+          select 1 from public.accounts a
+          where a.id = p_account_id and a.assigned_team_id = auth.uid()
+        )
+        or exists (
+          select 1 from public.account_team_members m
+          where m.account_id = p_account_id and m.team_id = auth.uid()
+        )
+      )
+    );
+$$;
+
+revoke all on function public.user_can_manage_account(uuid) from public, anon;
+grant execute on function public.user_can_manage_account(uuid) to authenticated, service_role;
+
+create table if not exists public.tasks (
+  id uuid primary key default gen_random_uuid(),
+  account_id uuid not null references public.accounts(id) on delete cascade,
+  title text not null,
+  status text not null default 'todo' check (status in ('todo', 'in_progress', 'done')),
+  deadline date not null,
+  assignee_id uuid not null references public.users(id) on delete restrict,
+  created_by uuid not null references public.users(id) on delete restrict,
+  due_reminded_on date,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists tasks_account_deadline_idx on public.tasks(account_id, deadline);
+create index if not exists tasks_assignee_idx on public.tasks(assignee_id);
+
+create table if not exists public.task_notes (
+  id uuid primary key default gen_random_uuid(),
+  task_id uuid not null references public.tasks(id) on delete cascade,
+  author_id uuid not null references public.users(id) on delete restrict,
+  body text not null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists task_notes_task_created_idx on public.task_notes(task_id, created_at);
+
+create or replace function public.tasks_validate_assignee()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if not exists (
+    select 1
+    from public.users u
+    where u.id = new.assignee_id
+      and (
+        u.role in ('admin', 'team')
+        or (
+          u.role = 'client'
+          and (
+            exists (
+              select 1 from public.accounts a
+              where a.id = new.account_id and a.assigned_client_id = u.id
+            )
+            or exists (
+              select 1 from public.account_client_members m
+              where m.account_id = new.account_id and m.client_id = u.id
+            )
+          )
+        )
+      )
+  ) then
+    raise exception 'That person cannot be assigned on this account.';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists tasks_validate_assignee on public.tasks;
+create trigger tasks_validate_assignee
+  before insert or update on public.tasks
+  for each row execute function public.tasks_validate_assignee();
+
+create or replace function public.tasks_guard_update()
+returns trigger
+language plpgsql
+security invoker
+set search_path = public
+as $$
+begin
+  if new.deadline is distinct from old.deadline then
+    new.due_reminded_on := null;
+  end if;
+  if auth.uid() is null or public.current_user_role() in ('admin', 'team') then
+    return new;
+  end if;
+  if old.assignee_id is distinct from auth.uid() then
+    raise exception 'You can only update a task assigned to you.';
+  end if;
+  if new.account_id is distinct from old.account_id
+     or new.title is distinct from old.title
+     or new.deadline is distinct from old.deadline
+     or new.assignee_id is distinct from old.assignee_id
+     or new.created_by is distinct from old.created_by
+     or new.due_reminded_on is distinct from old.due_reminded_on
+     or new.created_at is distinct from old.created_at
+     or new.status not in ('todo', 'in_progress', 'done') then
+    raise exception 'You can only change the status.';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists tasks_guard_update on public.tasks;
+create trigger tasks_guard_update
+  before update on public.tasks
+  for each row execute function public.tasks_guard_update();
+
+alter table public.tasks enable row level security;
+alter table public.task_notes enable row level security;
+
+drop policy if exists tasks_select on public.tasks;
+create policy tasks_select on public.tasks
+  for select to authenticated
+  using (public.user_can_manage_account(account_id) or assignee_id = auth.uid());
+
+drop policy if exists tasks_insert on public.tasks;
+create policy tasks_insert on public.tasks
+  for insert to authenticated
+  with check (public.user_can_manage_account(account_id) and created_by = auth.uid());
+
+drop policy if exists tasks_update on public.tasks;
+create policy tasks_update on public.tasks
+  for update to authenticated
+  using (public.user_can_manage_account(account_id) or assignee_id = auth.uid())
+  with check (public.user_can_manage_account(account_id) or assignee_id = auth.uid());
+
+drop policy if exists task_notes_select on public.task_notes;
+create policy task_notes_select on public.task_notes
+  for select to authenticated
+  using (
+    exists (
+      select 1 from public.tasks t
+      where t.id = task_id
+        and (public.user_can_manage_account(t.account_id) or t.assignee_id = auth.uid())
+    )
+  );
+
+drop policy if exists task_notes_insert on public.task_notes;
+create policy task_notes_insert on public.task_notes
+  for insert to authenticated
+  with check (
+    author_id = auth.uid()
+    and exists (
+      select 1 from public.tasks t
+      where t.id = task_id
+        and (public.user_can_manage_account(t.account_id) or t.assignee_id = auth.uid())
+    )
+  );
+
+-- Manual pricing inputs. Mapped SKUs use sku_mapping_id; upcoming products use sheet + product_name.
+create table if not exists public.pricing_manual_inputs (
+  id uuid primary key default gen_random_uuid(),
+  account_id uuid not null references public.accounts(id) on delete cascade,
+  sku_mapping_id uuid references public.sku_mappings(id) on delete cascade,
+  product_name text,
+  manual_sku text,
+  sheet text check (sheet is null or sheet in ('amazon_fba', 'amazon_fbm', 'temu')),
+  landing_cost numeric(12,4),
+  selling_price numeric(12,4),
+  fba_fee numeric(12,4),
+  storage_ship numeric(12,4),
+  misc_cost numeric(12,4),
+  ppc_pct numeric(8,4),
+  deal_pct numeric(8,4),
+  channel_mode text check (channel_mode is null or channel_mode in ('fba', 'fbm')),
+  temu_platform_price numeric(12,4),
+  temu_shipping numeric(12,4),
+  temu_ship_cost numeric(12,4),
+  temu_fulfilment numeric(12,4),
+  temu_deal_pct numeric(8,4),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (account_id, sku_mapping_id)
+);

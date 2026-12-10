@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { isAmazonGeneratedReturnSku } from "@/lib/amazon/ignored-skus";
 import { createClient } from "@/lib/supabase/client";
 import { fetchAllRows } from "@/lib/supabase/fetch-all";
 
@@ -52,7 +53,7 @@ export default function UnmatchedAmazonSkusPanel({
     const agg = new Map<string, UnmatchedSku>();
     for (const row of facts || []) {
       const sku = String(row.sku || "").trim().toUpperCase();
-      if (!sku || known.has(sku)) continue;
+      if (!sku || known.has(sku) || isAmazonGeneratedReturnSku(sku)) continue;
       const cur = agg.get(sku) || { sku, units: 0, lastSeen: row.sale_date };
       cur.units += Number(row.qty || 0);
       if (row.sale_date > cur.lastSeen) cur.lastSeen = row.sale_date;

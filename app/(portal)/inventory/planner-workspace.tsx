@@ -1,32 +1,109 @@
 "use client";
 
-import { useMemo, useState, useTransition } from "react";
+import { useMemo, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import type { InventoryWorkspace, SkuSummary } from "@/lib/inventory/workspace";
 import { STATUS_LABEL, STATUS_ORDER, type PlannerRow, type PlannerStatus } from "@/lib/inventory/planner";
+import { dedupeStockCountRows, mergedStockMessage, type StockCountRow } from "@/lib/inventory/stock-csv";
+import { displaySku, downloadExcelTemplate, formatBoxes, readTableFile } from "@/lib/inventory/spreadsheet";
 import { formatUkDate } from "@/lib/utils/date";
-import { createFbaShipment, createPurchaseOrder, refreshFbaStock, updateSkuPlanning } from "./actions";
+import {
+  bulkUpdateSkuPlanning,
+  createFbaShipment,
+  createPurchaseOrder,
+  recordStockTake,
+  type StockTakeEntry,
+  refreshFbaStock,
+  updateSkuPlanning,
+} from "./actions";
 import { inventoryHref } from "./_components/inventory-shell";
-import { Card, Kpi, Notice, StatusBadge, btn, fmtDec, fmtInt, input, inputSm, td, th, useMoney } from "./_components/ui";
+import { Card, Kpi, Notice, StatusBadge, BusyOverlay, ProductCell, btn, fmtDec, fmtInt, input, inputSm, td, th, useMoney } from "./_components/ui";
 
-type Props = { workspace: InventoryWorkspace; accountId: string; canEdit: boolean };
+type Props = { workspace: InventoryWorkspace; accountId: string; canEdit: boolean; initialCountMode?: boolean };
 
-type SortKey = "product" | "status" | "velocity" | "fba" | "warehouse" | "onOrder" | "fbaDays" | "totalDays" | "reorderDate" | "orderUnits" | "fbaUnits" | "value";
+type SortKey =
+  | "product"
+  | "status"
+  | "velocity"
+  | "fba"
+  | "transit"
+  | "warehouse"
+  | "carton"
+  | "onOrder"
+  | "fbaDays"
+  | "totalDays"
+  | "reorderDate"
+  | "orderUnits"
+  | "fbaUnits"
+  | "value";
+
+const DAYS_PER_MONTH = 30;
+function unitsPerMonth(daily: number) {
+  return daily * DAYS_PER_MONTH;
+}
+
+type CountDraft = { fba: string; wh: string; carton: string; whByCarton: Record<string, string> };
+
+function draftForSku(sku: SkuSummary, fba: number | null | undefined, wh: number | null | undefined): CountDraft {
+  const whByCarton: Record<string, string> = {};
+  if ((sku.packProfileIds || []).length >= 2) {
+    for (const id of sku.packProfileIds) {
+      const lot = (sku.warehouseByCarton || []).find((c) => c.packProfileId === id);
+      whByCarton[id] = String(lot?.units ?? 0);
+    }
+    const loose = (sku.warehouseByCarton || []).find((c) => !c.packProfileId && c.units > 0);
+    if (loose) whByCarton[""] = String(loose.units);
+  }
+  return {
+    fba: fba == null ? "" : String(fba),
+    wh: wh == null ? "" : String(wh),
+    carton: sku.defaultPackProfileId || "",
+    whByCarton,
+  };
+}
+
+function multiCartonChanged(sku: SkuSummary, draft: CountDraft) {
+  if ((sku.packProfileIds || []).length < 2) return false;
+  const keys = new Set([
+    ...Object.keys(draft.whByCarton),
+    ...(sku.warehouseByCarton || []).map((c) => c.packProfileId || ""),
+  ]);
+  for (const key of keys) {
+    const next = Number(draft.whByCarton[key] || 0);
+    const prev = (sku.warehouseByCarton || []).find((c) => (c.packProfileId || "") === key)?.units ?? 0;
+    if (next !== prev) return true;
+  }
+  return false;
+}
 
 const STATUS_RANK = new Map(STATUS_ORDER.map((s, i) => [s, i]));
 
-export default function PlannerWorkspace({ workspace, accountId, canEdit }: Props) {
+export default function PlannerWorkspace({ workspace, accountId, canEdit, initialCountMode = false }: Props) {
   const router = useRouter();
   const money = useMoney(workspace.currency);
+  const fileRef = useRef<HTMLInputElement>(null);
   const [pending, startTransition] = useTransition();
   const [notice, setNotice] = useState<{ kind: "ok" | "error" | "info"; text: string } | null>(null);
   const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState<PlannerStatus | "all" | "action">("action");
+  const [statusFilter, setStatusFilter] = useState<PlannerStatus | "all" | "action">("all");
   const [supplierFilter, setSupplierFilter] = useState("all");
   const [showUnplanned, setShowUnplanned] = useState(false);
-  const [sort, setSort] = useState<{ key: SortKey; dir: "asc" | "desc" }>({ key: "status", dir: "asc" });
+  const [sort, setSort] = useState<{ key: SortKey; dir: "asc" | "desc" }>({ key: "velocity", dir: "desc" });
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [countMode, setCountMode] = useState(initialCountMode);
+  const [countDate, setCountDate] = useState(workspace.today);
+  const [countNotes, setCountNotes] = useState("");
+  const [countDrafts, setCountDrafts] = useState<Record<string, CountDraft>>(() => {
+    if (!initialCountMode) return {};
+    const init: Record<string, CountDraft> = {};
+    const rows = new Map(workspace.rows.map((r) => [r.mappingId, r]));
+    for (const s of workspace.skus) {
+      const r = rows.get(s.mappingId);
+      init[s.mappingId] = draftForSku(s, r?.fbaOnHand, r?.warehouseOnHand);
+    }
+    return init;
+  });
 
   const skuById = useMemo(() => new Map(workspace.skus.map((s) => [s.mappingId, s])), [workspace.skus]);
   const rowById = useMemo(() => new Map(workspace.rows.map((r) => [r.mappingId, r])), [workspace.rows]);
@@ -36,6 +113,8 @@ export default function PlannerWorkspace({ workspace, accountId, canEdit }: Prop
     let stockValue = 0;
     let inTransit = 0;
     let onOrder = 0;
+    let warehouseUnits = 0;
+    let warehouseBoxes = 0;
     for (const r of workspace.rows) {
       const sku = skuById.get(r.mappingId);
       if (!sku?.isPlanned) continue;
@@ -43,8 +122,11 @@ export default function PlannerWorkspace({ workspace, accountId, canEdit }: Prop
       stockValue += r.stockValue;
       inTransit += r.fbaInTransit;
       onOrder += r.onOrder;
+      const wh = r.warehouseOnHand || 0;
+      warehouseUnits += wh;
+      if (sku.unitsPerBox && sku.unitsPerBox > 0) warehouseBoxes += wh / sku.unitsPerBox;
     }
-    return { ...c, stockValue, inTransit, onOrder };
+    return { ...c, stockValue, inTransit, onOrder, warehouseUnits, warehouseBoxes };
   }, [workspace.rows, skuById]);
 
   const visible = useMemo(() => {
@@ -75,8 +157,12 @@ export default function PlannerWorkspace({ workspace, accountId, canEdit }: Prop
           return r.totalVelocity;
         case "fba":
           return r.fbaOnHand ?? -1;
+        case "transit":
+          return r.fbaInTransit;
         case "warehouse":
           return r.warehouseOnHand ?? -1;
+        case "carton":
+          return (sku.unitsPerBox || 0);
         case "onOrder":
           return r.onOrder;
         case "fbaDays":
@@ -188,30 +274,236 @@ export default function PlannerWorkspace({ workspace, accountId, canEdit }: Prop
     });
   }
 
-  function exportCsv() {
-    const header = ["Product", "Amazon SKU", "Temu SKU", "Supplier", "Status", "Velocity/day", "FBA /day", "Direct /day", "FBA on hand", "In transit", "Warehouse", "On order", "FBA days", "Total days", "Reorder date", "Order units", "Ship to FBA units", "Stock value"];
-    const lines = visible.map((r) => {
-      const s = skuById.get(r.mappingId)!;
-      return [s.productName, s.amazonSku || "", s.temuSkuId || "", s.supplierName || "", STATUS_LABEL[r.status], r.totalVelocity, r.fbaVelocity, r.directVelocity, r.fbaOnHand ?? "", r.fbaInTransit, r.warehouseOnHand ?? "", r.onOrder, r.fbaDaysOfCover ?? "", r.totalDaysOfCover ?? "", r.reorderDate || "", r.recommendedOrderUnits, r.recommendedFbaUnits, r.stockValue];
+  function exportTemplate() {
+    const packName = new Map(workspace.packProfiles.map((p) => [p.id, p.profileName]));
+    const skuList = workspace.skus.map((s) => displaySku(s)).filter(Boolean);
+    const cartonList = workspace.packProfiles.map((p) => p.profileName);
+    void downloadExcelTemplate(`stocks-counts-${workspace.today}.xlsx`, {
+      sheetName: "Stock counts",
+      columns: [
+        { header: "SKU", width: 22, listKey: "skus" },
+        { header: "Product", width: 28 },
+        { header: "FBA units", width: 12 },
+        { header: "3PL units", width: 12 },
+        { header: "Carton", width: 20, listKey: "cartons" },
+      ],
+      lists: { skus: skuList, cartons: cartonList },
+      rows: visible.map((r) => {
+        const s = skuById.get(r.mappingId)!;
+        return [
+          displaySku(s),
+          s.productName,
+          r.fbaOnHand ?? "",
+          r.warehouseOnHand ?? "",
+          s.defaultPackProfileId ? packName.get(s.defaultPackProfileId) || "" : "",
+        ];
+      }),
+      blankRows: 20,
     });
-    const csv = [header, ...lines].map((row) => row.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `inventory-planner-${workspace.today}.csv`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+  }
+
+  function startCount() {
+    const init: Record<string, CountDraft> = {};
+    for (const s of workspace.skus) {
+      const r = rowById.get(s.mappingId);
+      init[s.mappingId] = draftForSku(s, r?.fbaOnHand, r?.warehouseOnHand);
+    }
+    setCountDrafts(init);
+    setCountDate(workspace.today);
+    setCountMode(true);
+    setStatusFilter("all");
+  }
+
+  function saveCount() {
+    const entries = workspace.skus
+      .map((s) => {
+        const c = countDrafts[s.mappingId];
+        if (!c) return null;
+        const r = rowById.get(s.mappingId);
+        const fbaChanged = c.fba !== (r?.fbaOnHand == null ? "" : String(r.fbaOnHand));
+        const split = (s.packProfileIds || []).length >= 2;
+        const lotsChanged = split && multiCartonChanged(s, c);
+        const whChanged = !split && c.wh !== (r?.warehouseOnHand == null ? "" : String(r.warehouseOnHand));
+        if (!fbaChanged && !whChanged && !lotsChanged) return null;
+        const lots = split
+          ? Object.entries(c.whByCarton).map(([id, raw]) => ({ packProfileId: id || null, units: Math.max(0, Number(raw) || 0) }))
+          : null;
+        const warehouseUnits = lots ? lots.reduce((sum, lot) => sum + lot.units, 0) : Number(c.wh) || (whChanged ? 0 : r?.warehouseOnHand || 0);
+        if (!split && c.fba === "" && c.wh === "") return null;
+        const entry: StockTakeEntry = {
+          mappingId: s.mappingId,
+          fbaUnits: Number(c.fba) || (fbaChanged ? 0 : r?.fbaOnHand || 0),
+          warehouseUnits,
+        };
+        if (lots) entry.warehouseByCarton = lots;
+        return entry;
+      })
+      .filter((e): e is StockTakeEntry => !!e);
+    const cartonUpdates = workspace.skus
+      .map((s) => {
+        const c = countDrafts[s.mappingId];
+        if (!c) return null;
+        const next = c.carton || null;
+        const prev = s.defaultPackProfileId || null;
+        if (next === prev) return null;
+        return { mappingId: s.mappingId, defaultPackProfileId: next };
+      })
+      .filter((e): e is { mappingId: string; defaultPackProfileId: string | null } => !!e);
+
+    if (!entries.length && !cartonUpdates.length) {
+      setNotice({ kind: "info", text: "No counts or cartons were changed." });
+      setCountMode(false);
+      return;
+    }
+    if (entries.length && !countNotes.trim()) {
+      setNotice({ kind: "error", text: "Add a reason for this stock take." });
+      return;
+    }
+    startTransition(async () => {
+      let savedCounts = 0;
+      if (entries.length) {
+        const res = await recordStockTake(accountId, { date: countDate, entries, notes: countNotes || null });
+        if (!res.ok) {
+          setNotice({ kind: "error", text: res.error });
+          return;
+        }
+        savedCounts = res.data?.saved || entries.length;
+      }
+      if (cartonUpdates.length) {
+        const res = await bulkUpdateSkuPlanning(accountId, cartonUpdates);
+        if (!res.ok) {
+          setNotice({
+            kind: "error",
+            text: savedCounts
+              ? `Stock take saved for ${savedCounts} SKU${savedCounts === 1 ? "" : "s"}, but carton updates failed: ${res.error}`
+              : res.error,
+          });
+          router.refresh();
+          return;
+        }
+      }
+      const bits = [
+        savedCounts ? `Stock take saved for ${savedCounts} SKU${savedCounts === 1 ? "" : "s"}` : "",
+        cartonUpdates.length ? `updated carton on ${cartonUpdates.length} SKU${cartonUpdates.length === 1 ? "" : "s"}` : "",
+      ].filter(Boolean);
+      setNotice({ kind: "ok", text: `${bits.join(" and ")}.` });
+      setCountMode(false);
+      setCountNotes("");
+      router.refresh();
+    });
+  }
+
+  async function uploadCounts(file: File) {
+    const lines = await readTableFile(file);
+    if (lines.length < 2) {
+      setNotice({ kind: "error", text: "The file needs a header row and at least one SKU." });
+      return;
+    }
+    const header = lines[0].map((h) => h.toLowerCase());
+    const skuIdx = header.findIndex((h) => h === "amazon sku" || h === "sku" || (h.includes("sku") && !h.includes("product") && !h.includes("temu")));
+    const whIdx = header.findIndex((h) => h.includes("3pl") || h.includes("warehouse"));
+    const fbaIdx = header.findIndex((h) => h.includes("fba") && h.includes("unit"));
+    const fbaIdxAlt = header.findIndex((h) => h === "fba units" || h === "fba");
+    const fbaCol = fbaIdx >= 0 ? fbaIdx : fbaIdxAlt;
+    const cartonIdx = header.findIndex((h) => h.includes("carton") || h.includes("box"));
+    if (skuIdx < 0 || whIdx < 0) {
+      setNotice({ kind: "error", text: "Use columns SKU and 3PL units. Download the Excel template and pick SKUs from the dropdown." });
+      return;
+    }
+    const skuIndex = new Map<string, string[]>();
+    for (const s of workspace.skus) {
+      for (const key of [s.amazonSku, s.temuSkuId, s.tiktokSku]) {
+        const norm = String(key || "").trim().toUpperCase();
+        if (!norm) continue;
+        const list = skuIndex.get(norm) || [];
+        if (!list.includes(s.mappingId)) list.push(s.mappingId);
+        skuIndex.set(norm, list);
+      }
+    }
+    const parsed: StockCountRow[] = [];
+    const missing: string[] = [];
+    for (const cols of lines.slice(1)) {
+      const sku = String(cols[skuIdx] || "").trim();
+      if (!sku) continue;
+      const hits = skuIndex.get(sku.toUpperCase()) || [];
+      if (hits.length !== 1) {
+        missing.push(sku);
+        continue;
+      }
+      const mappingId = hits[0];
+      const current = rowById.get(mappingId);
+      const warehouseUnits = Number(cols[whIdx]);
+      const fbaUnits = fbaCol >= 0 && cols[fbaCol] !== "" ? Number(cols[fbaCol]) : current?.fbaOnHand ?? 0;
+      if (!Number.isFinite(warehouseUnits) || warehouseUnits < 0) continue;
+      parsed.push({
+        mappingId,
+        label: sku,
+        fbaUnits: Number.isFinite(fbaUnits) ? Math.max(0, fbaUnits) : 0,
+        warehouseUnits,
+        carton: cartonIdx >= 0 ? String(cols[cartonIdx] || "").trim() || null : null,
+      });
+    }
+    const deduped = dedupeStockCountRows(parsed);
+    if (deduped.error) {
+      setNotice({ kind: "error", text: deduped.error });
+      return;
+    }
+    if (!deduped.rows.length) {
+      setNotice({ kind: "error", text: missing.length ? `No matching SKUs. Missing: ${missing.slice(0, 8).join(", ")}` : "No rows to import." });
+      return;
+    }
+    const packByName = new Map(workspace.packProfiles.map((p) => [p.profileName.trim().toLowerCase(), p.id]));
+    const unknownCartons = new Set<string>();
+    const entries = deduped.rows.map((row) => {
+      if (!row.cartons) return { mappingId: row.mappingId, fbaUnits: row.fbaUnits, warehouseUnits: row.warehouseUnits };
+      const lots = row.cartons.map((carton) => {
+        const packId = packByName.get(carton.name.toLowerCase());
+        if (!packId) unknownCartons.add(carton.name);
+        return { packProfileId: packId || null, units: carton.units };
+      });
+      return {
+        mappingId: row.mappingId,
+        fbaUnits: row.fbaUnits,
+        warehouseUnits: row.warehouseUnits,
+        warehouseByCarton: lots.filter((lot) => lot.packProfileId),
+      };
+    });
+    if (unknownCartons.size) {
+      setNotice({ kind: "error", text: `Unknown carton: ${Array.from(unknownCartons).slice(0, 3).join(", ")}. Create it under Inventory → Settings → Carton profiles.` });
+      return;
+    }
+    startTransition(async () => {
+      const res = await recordStockTake(accountId, {
+        date: workspace.today,
+        entries,
+        notes: "Counts uploaded from Excel/CSV",
+      });
+      if (!res.ok) setNotice({ kind: "error", text: res.error });
+      else {
+        const extra = mergedStockMessage(deduped.mergedLabels);
+        setNotice({
+          kind: "ok",
+          text: `Uploaded counts for ${res.data?.saved} SKU${res.data?.saved === 1 ? "" : "s"}.${extra ? ` ${extra}` : ""}${missing.length ? ` Skipped ${missing.length} unknown.` : ""}`,
+        });
+      }
+      router.refresh();
+    });
   }
 
   const sortIcon = (key: SortKey) => (sort.key === key ? (sort.dir === "asc" ? " ▲" : " ▼") : "");
 
   return (
     <div className="space-y-4">
+      <BusyOverlay show={pending} label="Updating inventory…" />
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-7">
         <Kpi label="Out of stock" value={counts.out_of_stock} tone={counts.out_of_stock ? "danger" : "default"} hint="Selling with nothing left" />
         <Kpi label="Order now" value={counts.order_now} tone={counts.order_now ? "danger" : "default"} hint="Pipeline below reorder point" />
         <Kpi label="Ship to FBA" value={counts.ship_to_fba} tone={counts.ship_to_fba ? "warn" : "default"} hint="FBA inside lead time" />
-        <Kpi label="Order soon" value={counts.order_soon} tone={counts.order_soon ? "warn" : "default"} hint="Reorder within 14 days" />
+        <Kpi
+          label="3PL units"
+          value={fmtInt(counts.warehouseUnits)}
+          hint={counts.warehouseBoxes > 0 ? `${fmtDec(counts.warehouseBoxes, 1)} boxes from carton profiles` : "On hand at warehouse"}
+        />
         <Kpi label="On order" value={fmtInt(counts.onOrder)} hint={`${workspace.openPurchaseOrders.length} open PO${workspace.openPurchaseOrders.length === 1 ? "" : "s"}`} href={inventoryHref("/inventory/purchase-orders", accountId)} />
         <Kpi label="In transit to FBA" value={fmtInt(counts.inTransit)} hint={`${workspace.openFbaShipments.filter((s) => s.status !== "draft").length} shipment(s) on the way`} href={inventoryHref("/inventory/fba-shipments", accountId)} />
         <Kpi label="Stock value" value={money(counts.stockValue)} hint="At COGS, FBA + transit + 3PL" />
@@ -225,7 +517,11 @@ export default function PlannerWorkspace({ workspace, accountId, canEdit }: Prop
           ) : (
             <span className="font-semibold text-slate-800">your stock counts − FBA sales since the count</span>
           )}
-          {!workspace.fbaLive.fresh ? <span className="ml-1 text-slate-500">· switches to live automatically once Amazon grants the Amazon Fulfillment role.</span> : null}
+          {!workspace.fbaLive.fresh ? (
+            <span className="ml-1 text-slate-500">
+              Amazon has not granted the Fulfillment role yet, so FBA stays on your counts. Use <button type="button" className="font-semibold text-plum-700 hover:underline" onClick={startCount}>Record stock take</button> or CSV upload for 3PL/FBA.
+            </span>
+          ) : null}
         </div>
         {canEdit ? (
           <button type="button" onClick={refreshFba} disabled={pending} className={btn.small}>
@@ -237,29 +533,45 @@ export default function PlannerWorkspace({ workspace, accountId, canEdit }: Prop
       {notice ? <Notice kind={notice.kind}>{notice.text}</Notice> : null}
 
       <Card
-        title="Planner"
-        subtitle={`${visible.length} of ${workspace.rows.length} SKUs · velocity blends 7/30/90-day sales (${Math.round(workspace.settings.velocityWeights.d7 * 100)}/${Math.round(workspace.settings.velocityWeights.d30 * 100)}/${Math.round(workspace.settings.velocityWeights.d90 * 100)}%) · safety ${workspace.settings.safetyDays}d · FBA transit+check-in ${workspace.settings.fbaTransitDays + workspace.settings.fbaCheckinDays}d`}
+        title={countMode ? "Stock take" : "Stocks"}
+        subtitle={
+          countMode
+            ? "Type physical counts and set the preferred carton on each row. Only changed counts/cartons are saved. Add a reason before saving counts."
+            : `${visible.length} of ${workspace.rows.length} SKUs · velocity 7/30/90 (${Math.round(workspace.settings.velocityWeights.d7 * 100)}/${Math.round(workspace.settings.velocityWeights.d30 * 100)}/${Math.round(workspace.settings.velocityWeights.d90 * 100)}%) · safety ${workspace.settings.safetyDays}d · FBA transit+check-in ${workspace.settings.fbaTransitDays + workspace.settings.fbaCheckinDays}d`
+        }
         actions={
-          <>
-            <button type="button" onClick={exportCsv} className={btn.secondary}>Export CSV</button>
-            {canEdit ? (
-              <>
-                <button type="button" onClick={createPoFromSelection} disabled={pending || selected.size === 0} className={btn.primary}>
-                  Create PO ({selected.size})
-                </button>
-                <button type="button" onClick={createShipmentFromSelection} disabled={pending || selected.size === 0} className={btn.plum}>
-                  Create FBA shipment ({selected.size})
-                </button>
-              </>
-            ) : null}
-          </>
+          countMode ? (
+            <>
+              <input type="date" value={countDate} onChange={(e) => setCountDate(e.target.value)} className={inputSm} style={{ width: 150 }} />
+              <input value={countNotes} onChange={(e) => setCountNotes(e.target.value)} placeholder="Why are these counts changing?" className={inputSm} style={{ width: 220 }} />
+              <button type="button" className={btn.small} onClick={() => setCountMode(false)} disabled={pending}>Cancel</button>
+              <button type="button" className={btn.smallPrimary} onClick={saveCount} disabled={pending}>{pending ? "Saving…" : "Save stock take"}</button>
+            </>
+          ) : (
+            <>
+              <button type="button" onClick={exportTemplate} className={btn.secondary}>Download Excel</button>
+              {canEdit ? <button type="button" className={btn.secondary} onClick={() => fileRef.current?.click()} disabled={pending}>Upload counts</button> : null}
+              {canEdit ? <button type="button" className={btn.secondary} onClick={startCount} disabled={pending}>Record stock take</button> : null}
+              {canEdit ? (
+                <>
+                  <button type="button" onClick={createPoFromSelection} disabled={pending || selected.size === 0} className={btn.primary}>
+                    Create PO ({selected.size})
+                  </button>
+                  <button type="button" onClick={createShipmentFromSelection} disabled={pending || selected.size === 0} className={btn.plum}>
+                    Create FBA shipment ({selected.size})
+                  </button>
+                </>
+              ) : null}
+              <input ref={fileRef} type="file" accept=".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" className="hidden" onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; if (file) void uploadCounts(file); }} />
+            </>
+          )
         }
       >
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search product, SKU, ASIN, supplier…" className={`${input} sm:w-72`} />
           <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value as PlannerStatus | "all" | "action")} className={`${input} sm:w-56`}>
-            <option value="action">Needs action</option>
             <option value="all">All statuses</option>
+            <option value="action">Needs action</option>
             {STATUS_ORDER.map((s) => (
               <option key={s} value={s}>
                 {STATUS_LABEL[s]} ({counts[s]})
@@ -285,9 +597,11 @@ export default function PlannerWorkspace({ workspace, accountId, canEdit }: Prop
                 <th className={th()}>{canEdit ? <input type="checkbox" checked={visible.length > 0 && visible.every((r) => selected.has(r.mappingId))} onChange={toggleAll} /> : null}</th>
                 <th className={th("cursor-pointer")} onClick={() => toggleSort("product")}>Product{sortIcon("product")}</th>
                 <th className={th("cursor-pointer")} onClick={() => toggleSort("status")}>Status{sortIcon("status")}</th>
-                <th className={th("cursor-pointer text-right")} onClick={() => toggleSort("velocity")}>Units/day{sortIcon("velocity")}</th>
+                <th className={th("cursor-pointer text-right")} onClick={() => toggleSort("velocity")}>Units/month{sortIcon("velocity")}</th>
                 <th className={th("cursor-pointer text-right")} onClick={() => toggleSort("fba")}>FBA{sortIcon("fba")}</th>
+                <th className={th("cursor-pointer text-right")} onClick={() => toggleSort("transit")}>In transit{sortIcon("transit")}</th>
                 <th className={th("cursor-pointer text-right")} onClick={() => toggleSort("warehouse")}>3PL{sortIcon("warehouse")}</th>
+                <th className={th("cursor-pointer")} onClick={() => toggleSort("carton")}>Carton{sortIcon("carton")}</th>
                 <th className={th("cursor-pointer text-right")} onClick={() => toggleSort("onOrder")}>On order{sortIcon("onOrder")}</th>
                 <th className={th("cursor-pointer text-right")} onClick={() => toggleSort("fbaDays")}>FBA days{sortIcon("fbaDays")}</th>
                 <th className={th("cursor-pointer text-right")} onClick={() => toggleSort("totalDays")}>Total days{sortIcon("totalDays")}</th>
@@ -300,7 +614,7 @@ export default function PlannerWorkspace({ workspace, accountId, canEdit }: Prop
             <tbody>
               {visible.length === 0 ? (
                 <tr>
-                  <td colSpan={13} className="px-3 py-8 text-center text-sm text-slate-500">
+                  <td colSpan={15} className="px-3 py-8 text-center text-sm text-slate-500">
                     Nothing matches these filters. {statusFilter === "action" ? "No SKUs need action right now." : ""}
                   </td>
                 </tr>
@@ -329,6 +643,20 @@ export default function PlannerWorkspace({ workspace, accountId, canEdit }: Prop
                     workspace={workspace}
                     money={money}
                     onNotice={(n) => setNotice(n)}
+                    countMode={countMode}
+                    countDraft={countDrafts[r.mappingId]}
+                    onCountChange={(patch) =>
+                      setCountDrafts((c) => ({
+                        ...c,
+                        [r.mappingId]: {
+                          fba: c[r.mappingId]?.fba ?? "",
+                          wh: c[r.mappingId]?.wh ?? "",
+                          carton: c[r.mappingId]?.carton ?? sku.defaultPackProfileId ?? "",
+                          whByCarton: c[r.mappingId]?.whByCarton ?? {},
+                          ...patch,
+                        },
+                      }))
+                    }
                   />
                 );
               })}
@@ -352,6 +680,9 @@ function PlannerRowView({
   workspace,
   money,
   onNotice,
+  countMode,
+  countDraft,
+  onCountChange,
 }: {
   row: PlannerRow;
   sku: SkuSummary;
@@ -364,6 +695,9 @@ function PlannerRowView({
   workspace: InventoryWorkspace;
   money: (v: number | null | undefined) => string;
   onNotice: (n: { kind: "ok" | "error" | "info"; text: string }) => void;
+  countMode: boolean;
+  countDraft?: CountDraft;
+  onCountChange: (patch: Partial<CountDraft>) => void;
 }) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
@@ -393,6 +727,8 @@ function PlannerRowView({
 
   const fbaCell = r.fbaOnHand == null ? "—" : fmtInt(r.fbaOnHand);
   const whCell = r.warehouseOnHand == null ? "—" : fmtInt(r.warehouseOnHand);
+  const fbaBoxes = formatBoxes(r.fbaOnHand, sku.unitsPerBox);
+  const whBoxes = formatBoxes(r.warehouseOnHand, sku.unitsPerBox);
   const rowTone = r.status === "out_of_stock" || r.status === "order_now" ? "bg-red-50/40" : r.status === "ship_to_fba" || r.status === "order_soon" ? "bg-amber-50/40" : "";
 
   return (
@@ -401,27 +737,171 @@ function PlannerRowView({
         <td className={td()}>{canEdit ? <input type="checkbox" checked={selected} onChange={(e) => onSelect(e.target.checked)} /> : null}</td>
         <td className={td("min-w-[14rem]")}>
           <button type="button" onClick={onToggle} className="text-left">
-            <span className="block font-medium text-slate-900">{sku.amazonSku || sku.temuSkuId || sku.tiktokSku}</span>
-            <span className="block text-xs text-slate-500">
-              {sku.productName}
-              {sku.supplierName ? ` · ${sku.supplierName}` : ""}
-            </span>
+            <ProductCell
+              productName={sku.productName}
+              amazonSku={sku.amazonSku}
+              asin={sku.asin}
+              temuSkuId={sku.temuSkuId}
+              tiktokSku={sku.tiktokSku}
+              extra={
+                <>
+                  {sku.supplierName ? <span className="block text-xs text-slate-400">{sku.supplierName}</span> : null}
+                  {!sku.isPlanned ? <span className="block text-xs text-slate-400">excluded from planning</span> : null}
+                </>
+              }
+            />
           </button>
         </td>
         <td className={td()}><StatusBadge status={r.status} /></td>
-        <td className={td("text-right")} title={`FBA ${fmtDec(r.fbaVelocity, 2)} · FBM ${fmtDec(r.velocity.fbm, 2)} · Temu ${fmtDec(r.velocity.temu, 2)} · TikTok ${fmtDec(r.velocity.tiktok, 2)}`}>
-          <span className="font-medium">{fmtDec(r.totalVelocity, 2)}</span>
+        <td className={td("text-right")} title={`FBA ${fmtDec(unitsPerMonth(r.fbaVelocity), 1)} · FBM ${fmtDec(unitsPerMonth(r.velocity.fbm), 1)} · Temu ${fmtDec(unitsPerMonth(r.velocity.temu), 1)} · TikTok ${fmtDec(unitsPerMonth(r.velocity.tiktok), 1)}`}>
+          <span className="font-medium">{fmtDec(unitsPerMonth(r.totalVelocity), 1)}</span>
           {r.velocitySource === "override" ? <span className="ml-1 text-xs text-plum-600">manual</span> : null}
-          <span className="block text-xs text-slate-500">FBA {fmtDec(r.fbaVelocity, 1)} · direct {fmtDec(r.directVelocity, 1)}</span>
+          <span className="block text-xs text-slate-500">FBA {fmtDec(unitsPerMonth(r.fbaVelocity), 0)} · direct {fmtDec(unitsPerMonth(r.directVelocity), 0)}</span>
         </td>
         <td className={td("text-right")}>
-          <span className="font-medium">{fbaCell}</span>
-          {r.fbaInTransit > 0 ? <span className="block text-xs text-amber-700">+{fmtInt(r.fbaInTransit)} in transit</span> : null}
-          {r.fbaReserved > 0 ? <span className="block text-xs text-slate-500">{fmtInt(r.fbaReserved)} reserved</span> : null}
+          {countMode ? (
+            <input
+              value={countDraft?.fba ?? ""}
+              onChange={(e) => onCountChange({ fba: e.target.value })}
+              className={`${inputSm} w-20 text-right`}
+              inputMode="numeric"
+              disabled={sku.fbaSource === "live"}
+              title={sku.fbaSource === "live" ? "Live from Amazon — not editable" : ""}
+            />
+          ) : (
+            <>
+              <span className="font-medium">{fbaCell}</span>
+              {fbaBoxes ? <span className="block text-xs text-slate-500">{fbaBoxes}</span> : null}
+              {r.fbaReserved > 0 ? <span className="block text-xs text-slate-500">{fmtInt(r.fbaReserved)} reserved</span> : null}
+            </>
+          )}
         </td>
         <td className={td("text-right")}>
-          <span className="font-medium">{whCell}</span>
-          {r.plannedToFba > 0 ? <span className="block text-xs text-slate-500">{fmtInt(r.plannedToFba)} on draft shipments</span> : null}
+          {r.fbaInTransit > 0 ? <span className="font-medium text-amber-800">{fmtInt(r.fbaInTransit)}</span> : <span className="text-slate-400">0</span>}
+        </td>
+        <td className={td("text-right")}>
+          {countMode && (sku.packProfileIds || []).length >= 2 ? (
+            <div className="min-w-[16rem] space-y-2 text-left">
+              {(sku.packProfileIds || []).map((id) => {
+                const pack = workspace.packProfiles.find((p) => p.id === id);
+                return (
+                  <label key={id} className="grid grid-cols-[minmax(0,1fr)_4.5rem] items-center gap-2">
+                    <span className="text-xs leading-snug text-slate-800">
+                      {pack?.profileName || "Carton"}
+                      {pack ? <span className="mt-0.5 block text-[11px] font-medium text-slate-500">{pack.unitsPerBox}/box</span> : null}
+                    </span>
+                    <input
+                      value={countDraft?.whByCarton?.[id] ?? "0"}
+                      onChange={(e) => onCountChange({ whByCarton: { ...(countDraft?.whByCarton || {}), [id]: e.target.value } })}
+                      className={`${inputSm} w-full text-right`}
+                      inputMode="numeric"
+                      aria-label={`${pack?.profileName || "Carton"} 3PL units`}
+                    />
+                  </label>
+                );
+              })}
+              {countDraft?.whByCarton?.[""] != null ? (
+                <label className="grid grid-cols-[minmax(0,1fr)_4.5rem] items-center gap-2">
+                  <span className="text-xs text-slate-600">Unassigned</span>
+                  <input
+                    value={countDraft.whByCarton[""]}
+                    onChange={(e) => onCountChange({ whByCarton: { ...countDraft.whByCarton, "": e.target.value } })}
+                    className={`${inputSm} w-full text-right`}
+                    inputMode="numeric"
+                    aria-label="Unassigned 3PL units"
+                  />
+                </label>
+              ) : null}
+            </div>
+          ) : countMode ? (
+            <input
+              value={countDraft?.wh ?? ""}
+              onChange={(e) => onCountChange({ wh: e.target.value })}
+              className={`${inputSm} w-20 text-right`}
+              inputMode="numeric"
+            />
+          ) : (
+            <>
+              <span className="font-medium">{whCell}</span>
+              {(sku.packProfileIds || []).length >= 2 ? (
+                <span className="mt-1 block min-w-[14rem] space-y-0.5 text-left text-[11px] leading-snug text-slate-500">
+                  {(sku.packProfileIds || []).map((id) => {
+                    const pack = workspace.packProfiles.find((p) => p.id === id);
+                    const units = (sku.warehouseByCarton || []).find((c) => c.packProfileId === id)?.units ?? 0;
+                    return (
+                      <span key={id} className="block">
+                        {fmtInt(units)} · {pack?.profileName || "Carton"}
+                        {pack ? ` (${pack.unitsPerBox}/box)` : ""}
+                      </span>
+                    );
+                  })}
+                </span>
+              ) : whBoxes ? (
+                <span className="block text-xs text-slate-500">{whBoxes}</span>
+              ) : null}
+              {r.plannedToFba > 0 ? <span className="block text-xs text-slate-500">{fmtInt(r.plannedToFba)} on draft shipments</span> : null}
+            </>
+          )}
+        </td>
+        <td className={td("text-xs text-slate-600")}>
+          {countMode && (sku.packProfileIds || []).length >= 2 ? (
+            <div className="min-w-[14rem] space-y-1">
+              <span className="block text-[11px] font-medium uppercase tracking-wide text-slate-400">Preferred</span>
+              <select
+                value={countDraft?.carton ?? sku.defaultPackProfileId ?? ""}
+                onChange={(e) => onCountChange({ carton: e.target.value })}
+                className={inputSm}
+                disabled={!canEdit}
+                style={{ minWidth: 220 }}
+              >
+                <option value="">No preferred carton</option>
+                {(sku.packProfileIds || []).map((id) => {
+                  const pack = workspace.packProfiles.find((p) => p.id === id);
+                  if (!pack) return null;
+                  return (
+                    <option key={id} value={id}>
+                      {pack.profileName} ({pack.unitsPerBox}/box)
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+          ) : countMode ? (
+            workspace.packProfiles.length === 0 ? (
+              <span className="text-slate-400">No cartons yet</span>
+            ) : (
+              <select
+                value={countDraft?.carton ?? sku.defaultPackProfileId ?? ""}
+                onChange={(e) => onCountChange({ carton: e.target.value })}
+                className={inputSm}
+                disabled={!canEdit}
+                style={{ minWidth: 220 }}
+              >
+                <option value="">No carton</option>
+                {workspace.packProfiles.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.profileName} ({p.unitsPerBox}/box)
+                  </option>
+                ))}
+              </select>
+            )
+          ) : (sku.packProfileIds || []).length > 0 ? (
+            <div className="min-w-[14rem] space-y-1 leading-snug">
+              {(sku.packProfileIds || []).map((id) => {
+                const pack = workspace.packProfiles.find((p) => p.id === id);
+                if (!pack) return null;
+                const preferred = id === sku.defaultPackProfileId;
+                return (
+                  <span key={id} className="block">
+                    {pack.profileName} ({pack.unitsPerBox}/box)
+                    {preferred ? <span className="ml-1 text-[11px] text-slate-400">preferred</span> : null}
+                  </span>
+                );
+              })}
+            </div>
+          ) : (
+            <span className="text-slate-400">—</span>
+          )}
         </td>
         <td className={td("text-right")}>{r.onOrder > 0 ? fmtInt(r.onOrder) : <span className="text-slate-400">0</span>}</td>
         <td className={td("text-right")}>
@@ -462,7 +942,7 @@ function PlannerRowView({
       {open ? (
         <tr className="border-t border-slate-100 bg-slate-50/60">
           <td />
-          <td colSpan={12} className="px-2 py-3">
+          <td colSpan={14} className="px-2 py-3">
             <div className="grid gap-4 lg:grid-cols-3">
               <div className="space-y-2 text-sm">
                 <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Why</h4>
@@ -495,7 +975,7 @@ function PlannerRowView({
                       <th className="py-1 text-right font-medium">30d</th>
                       <th className="py-1 text-right font-medium">90d</th>
                       <th className="py-1 text-right font-medium">365d</th>
-                      <th className="py-1 text-right font-medium">/day</th>
+                      <th className="py-1 text-right font-medium">/month</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -509,7 +989,7 @@ function PlannerRowView({
                           <td className="py-1 text-right">{fmtInt(d?.units30 || 0)}</td>
                           <td className="py-1 text-right">{fmtInt(d?.units90 || 0)}</td>
                           <td className="py-1 text-right">{fmtInt(d?.units365 || 0)}</td>
-                          <td className="py-1 text-right font-medium">{fmtDec(r.velocity[ch], 2)}</td>
+                          <td className="py-1 text-right font-medium">{fmtDec(unitsPerMonth(r.velocity[ch]), 1)}</td>
                         </tr>
                       );
                     })}
@@ -541,13 +1021,22 @@ function PlannerRowView({
                     <input value={draft.moq} onChange={(e) => setDraft({ ...draft, moq: e.target.value })} className={inputSm} disabled={!canEdit} inputMode="numeric" />
                   </label>
                   <label className="text-xs text-slate-600">
-                    Carton
+                    Default carton
                     <select value={draft.defaultPackProfileId} onChange={(e) => setDraft({ ...draft, defaultPackProfileId: e.target.value })} className={inputSm} disabled={!canEdit}>
                       <option value="">— none —</option>
                       {workspace.packProfiles.map((p) => (
                         <option key={p.id} value={p.id}>{p.profileName} ({p.unitsPerBox}/ctn)</option>
                       ))}
                     </select>
+                    {(sku.packProfileIds || []).filter((id) => id !== draft.defaultPackProfileId).length > 0 ? (
+                      <span className="mt-1 block text-[11px] text-slate-500">
+                        Also linked:{" "}
+                        {workspace.packProfiles
+                          .filter((p) => (sku.packProfileIds || []).includes(p.id) && p.id !== draft.defaultPackProfileId)
+                          .map((p) => `${p.profileName} (${p.unitsPerBox})`)
+                          .join(", ")}
+                      </span>
+                    ) : null}
                   </label>
                   <label className="text-xs text-slate-600">
                     Velocity override (units/day)

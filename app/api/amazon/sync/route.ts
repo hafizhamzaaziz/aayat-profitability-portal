@@ -16,6 +16,10 @@ type SyncBody = {
   accountId?: string;
   from?: string; // YYYY-MM-DD
   to?: string;   // YYYY-MM-DD
+  /** When false, Finance-only (no Deferred Orders pass). */
+  includeDeferred?: boolean;
+  /** Skip Finance; merge Deferred estimates into existing month reports. */
+  deferredOnly?: boolean;
 };
 
 function toIsoDate(value: unknown): string | null {
@@ -25,10 +29,17 @@ function toIsoDate(value: unknown): string | null {
 }
 
 function defaultRange(): { from: string; to: string } {
-  const today = new Date();
-  const to = today.toISOString().slice(0, 10);
-  const past = new Date(today.getTime() - 90 * 24 * 60 * 60 * 1000);
-  const from = past.toISOString().slice(0, 10);
+  // Previous calendar month when the client omits from/to. The Settings UI
+  // normally sends an explicit range and auto-chunks anything longer than
+  // 14 days so a full month does not time out in one serverless invocation.
+  const now = new Date();
+  const firstOfThisMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  const lastOfPrev = new Date(firstOfThisMonth.getTime() - 24 * 60 * 60 * 1000);
+  const y = lastOfPrev.getUTCFullYear();
+  const m = lastOfPrev.getUTCMonth();
+  const from = `${y}-${String(m + 1).padStart(2, "0")}-01`;
+  const lastDay = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  const to = `${y}-${String(m + 1).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
   return { from, to };
 }
 
@@ -91,7 +102,12 @@ export async function POST(request: NextRequest) {
       accountId,
       vatRatePct,
       cogsVatReclaimPct,
-      options: { from, to },
+      options: {
+        from,
+        to,
+        includeDeferred: body.includeDeferred !== false,
+        deferredOnly: body.deferredOnly === true,
+      },
     });
     return Response.json(result);
   } catch (err) {

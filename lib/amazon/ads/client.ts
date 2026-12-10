@@ -61,7 +61,74 @@ export type SpAdvertisedProductRow = {
   unitsSoldClicks7d?: number;
 };
 
+/** Report families we pull so total cost matches Campaign Manager (SP+SB+SD). */
+export type AdsReportKind = "sp" | "sb" | "sd";
+
 export type AdsReportStatus = "PENDING" | "PROCESSING" | "COMPLETED" | "FAILURE";
+
+type ReportConfig = {
+  kind: AdsReportKind;
+  adProduct: string;
+  reportTypeId: string;
+  groupBy: string[];
+  columns: string[];
+  label: string;
+};
+
+const REPORT_CONFIGS: ReportConfig[] = [
+  {
+    kind: "sp",
+    adProduct: "SPONSORED_PRODUCTS",
+    reportTypeId: "spAdvertisedProduct",
+    groupBy: ["advertiser"],
+    columns: [
+      "date",
+      "campaignId",
+      "campaignName",
+      "adGroupId",
+      "adGroupName",
+      "advertisedSku",
+      "advertisedAsin",
+      "cost",
+      "impressions",
+      "clicks",
+      "sales7d",
+      "purchases7d",
+      "unitsSoldClicks7d",
+    ],
+    label: "SP advertised product",
+  },
+  // Sponsored Brands has no ASIN/SKU advertised-product report — campaign
+  // daily cost still lands in Campaign Manager total. Allocate as blank-SKU.
+  {
+    kind: "sb",
+    adProduct: "SPONSORED_BRANDS",
+    reportTypeId: "sbCampaigns",
+    groupBy: ["campaign"],
+    columns: ["date", "campaignId", "campaignName", "cost", "impressions", "clicks"],
+    label: "SB campaigns",
+  },
+  {
+    kind: "sd",
+    adProduct: "SPONSORED_DISPLAY",
+    reportTypeId: "sdAdvertisedProduct",
+    groupBy: ["advertiser"],
+    // SD uses promotedSku/promotedAsin (advertised* is SP-only and returns 400).
+    columns: [
+      "date",
+      "campaignId",
+      "campaignName",
+      "adGroupId",
+      "adGroupName",
+      "promotedSku",
+      "promotedAsin",
+      "cost",
+      "impressions",
+      "clicks",
+    ],
+    label: "SD advertised product",
+  },
+];
 
 export class AdsApiClient {
   private accessToken: string | null = null;
@@ -140,43 +207,56 @@ export class AdsApiClient {
    * by SKU it reconciles 1:1 with the "Advertised product" CSV the UI
    * exports.
    */
+  /**
+   * Request one Ads v3 async report. Campaign Manager "Total cost" includes
+   * Sponsored Products + Brands + Display — call for each kind.
+   */
+  async requestSpendReport(input: {
+    profileId: number;
+    startDate: string;
+    endDate: string;
+    kind: AdsReportKind;
+  }): Promise<{ reportId: string; kind: AdsReportKind; reusedDuplicate?: boolean }> {
+    const cfg = REPORT_CONFIGS.find((c) => c.kind === input.kind);
+    if (!cfg) throw new Error(`Unknown Ads report kind: ${input.kind}`);
+    const body = {
+      name: `aayat-portal ${cfg.label} ${input.startDate}_${input.endDate}_${Date.now()}`,
+      startDate: input.startDate,
+      endDate: input.endDate,
+      configuration: {
+        adProduct: cfg.adProduct,
+        groupBy: cfg.groupBy,
+        columns: cfg.columns,
+        reportTypeId: cfg.reportTypeId,
+        timeUnit: "DAILY",
+        format: "GZIP_JSON",
+      },
+    };
+    try {
+      const res = await this.request("POST", "/reporting/reports", {
+        profileId: input.profileId,
+        body,
+      });
+      const json = (await res.json()) as { reportId: string };
+      return { reportId: json.reportId, kind: input.kind };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const dup = msg.match(/425[\s\S]*?duplicate of\s*:\s*([0-9a-f-]{36})/i);
+      if (dup?.[1]) {
+        return { reportId: dup[1], kind: input.kind, reusedDuplicate: true };
+      }
+      throw err;
+    }
+  }
+
+  /** @deprecated Prefer requestSpendReport({ kind: "sp" }) — kept for older call sites. */
   async requestSpAdvertisedProductReport(input: {
     profileId: number;
-    startDate: string; // "YYYY-MM-DD"
+    startDate: string;
     endDate: string;
-  }): Promise<{ reportId: string }> {
-    const res = await this.request("POST", "/reporting/reports", {
-      profileId: input.profileId,
-      body: {
-        name: `aayat-portal SP advertised product ${input.startDate}_${input.endDate}`,
-        startDate: input.startDate,
-        endDate: input.endDate,
-        configuration: {
-          adProduct: "SPONSORED_PRODUCTS",
-          groupBy: ["advertiser"],
-          columns: [
-            "date",
-            "campaignId",
-            "campaignName",
-            "adGroupId",
-            "adGroupName",
-            "advertisedSku",
-            "advertisedAsin",
-            "cost",
-            "impressions",
-            "clicks",
-            "sales7d",
-            "purchases7d",
-            "unitsSoldClicks7d",
-          ],
-          reportTypeId: "spAdvertisedProduct",
-          timeUnit: "DAILY",
-          format: "GZIP_JSON",
-        },
-      },
-    });
-    const json = (await res.json()) as { reportId: string };
-    return { reportId: json.reportId };
+  }): Promise<{ reportId: string; reusedDuplicate?: boolean }> {
+    const out = await this.requestSpendReport({ ...input, kind: "sp" });
+    return { reportId: out.reportId, reusedDuplicate: out.reusedDuplicate };
   }
 
   async getReport(profileId: number, reportId: string): Promise<{
@@ -240,6 +320,26 @@ export class AdsApiClient {
     } else {
       json = buf.toString("utf8");
     }
-    return JSON.parse(json) as SpAdvertisedProductRow[];
+    const parsed = JSON.parse(json) as Array<Record<string, unknown>>;
+    // Normalise SB/SD rows onto the SP shape (cost + optional SKU + date).
+    return (Array.isArray(parsed) ? parsed : []).map((row) => {
+      const date = String(row.date || row.startDate || "").slice(0, 10);
+      const skuRaw = row.advertisedSku ?? row.promotedSku ?? row.sku ?? row.sellerSku ?? null;
+      const asinRaw = row.advertisedAsin ?? row.promotedAsin ?? null;
+      return {
+        date,
+        advertisedSku: skuRaw == null || skuRaw === "" ? null : String(skuRaw),
+        advertisedAsin: asinRaw == null || asinRaw === "" ? null : String(asinRaw),
+        campaignId: Number(row.campaignId) || 0,
+        campaignName: String(row.campaignName || ""),
+        adGroupId: Number(row.adGroupId) || 0,
+        adGroupName: String(row.adGroupName || ""),
+        cost: Number(row.cost) || 0,
+        impressions: Number(row.impressions) || 0,
+        clicks: Number(row.clicks) || 0,
+        sales7d: Number(row.sales7d ?? row.sales14d) || undefined,
+        purchases7d: Number(row.purchases7d ?? row.purchases14d) || undefined,
+      } satisfies SpAdvertisedProductRow;
+    });
   }
 }

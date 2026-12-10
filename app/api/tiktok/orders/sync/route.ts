@@ -3,6 +3,7 @@ import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { requireStaffAccountAccess } from "@/lib/auth/require-account";
 import { loadTiktokClient, updateTiktokSyncStatus } from "@/lib/tiktok/credentials";
+import { fetchTiktokFeesByOrderId } from "@/lib/tiktok/finance";
 import { fetchTiktokOrderRows } from "@/lib/tiktok/orders";
 
 export const runtime = "nodejs";
@@ -13,6 +14,8 @@ type SyncBody = {
   accountId?: string;
   from?: string; // YYYY-MM-DD (inclusive)
   to?: string; // YYYY-MM-DD (inclusive)
+  /** When true, skip Finance statement pull (orders only). Default false. */
+  skipFinance?: boolean;
 };
 
 function toIsoDate(value: unknown): string | null {
@@ -26,9 +29,12 @@ function toIsoDate(value: unknown): string | null {
  *   body: { accountId, from, to }
  *
  * Pulls TikTok Shop orders created within [from 00:00, to+1 00:00) and returns
- * them as normalized rows (same shape as the "All orders" export). The report
- * workbench feeds these straight into the existing TikTok P&L engine — nothing
- * is persisted here, so the user still reviews the preview and clicks Save.
+ * them as normalized rows (same shape as the "All orders" export). Also pulls
+ * Finance statement transactions (seller.finance.info) and stamps
+ * "Platform Fee Amount" when an order has settled — otherwise P&L keeps the
+ * 12% + £0.50 estimate for that order.
+ *
+ * Nothing is persisted here; the workbench previews then Save.
  *
  * Admin/team only.
  */
@@ -76,16 +82,46 @@ export async function POST(request: NextRequest) {
 
   try {
     const { client, shopName } = await loadTiktokClient(accountId);
-    const { rows, orderCount, pages } = await fetchTiktokOrderRows(client, fromIso, toIso);
+
+    let financeWarning: string | null = null;
+    let feesMatched = 0;
+    let statementCount = 0;
+    let transactionCount = 0;
+    let fees = null as Awaited<ReturnType<typeof fetchTiktokFeesByOrderId>>["fees"] | null;
+
+    if (!body.skipFinance) {
+      try {
+        const finance = await fetchTiktokFeesByOrderId(client, fromIso, toIso);
+        fees = finance.fees;
+        statementCount = finance.statementCount;
+        transactionCount = finance.transactionCount;
+      } catch (financeErr) {
+        // Orders still useful without Finance; common until seller re-auths with seller.finance.info.
+        financeWarning =
+          financeErr instanceof Error ? financeErr.message : String(financeErr);
+        fees = null;
+      }
+    }
+
+    const result = await fetchTiktokOrderRows(client, fromIso, toIso, { fees });
+    feesMatched = result.feesMatched;
     await updateTiktokSyncStatus(accountId, { ok: true });
     return Response.json({
       ok: true,
-      rows,
-      orderCount,
-      lineCount: rows.length,
-      pages,
+      rows: result.rows,
+      orderCount: result.orderCount,
+      lineCount: result.rows.length,
+      pages: result.pages,
       shopName,
       range: { from, to },
+      finance: {
+        ok: !financeWarning,
+        warning: financeWarning,
+        statementCount,
+        transactionCount,
+        feesMatched,
+        estimatedOrders: Math.max(0, result.orderCount - feesMatched),
+      },
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

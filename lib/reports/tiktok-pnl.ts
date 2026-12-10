@@ -16,8 +16,9 @@
  *   • Refunds: "Order Refund Amount" (col W, incl VAT) is per SKU line; the
  *     order's refund is the sum of its lines. Net revenue = Order Amount −
  *     refunds.
- *   • TikTok commission (incl VAT) = 12% × Order Amount (gross) + £0.50, once
- *     per order.
+ *   • TikTok commission (incl VAT) = settled "Platform Fee Amount" when the
+ *     Finance sync filled it; otherwise 12% × Order Amount (gross) + £0.50,
+ *     once per order.
  *   • COGS: per net unit (Quantity − Returns) at the seller-SKU's unit cost,
  *     resolved through the bridged COGS lookup (TikTok Seller SKU ↔ Amazon
  *     SKU ↔ Temu SKU ID).
@@ -114,6 +115,7 @@ const FIELD_ALIASES: Record<string, string[][]> = {
   subtotal_after_discount: [["subtotal after discount"]],
   order_amount: [["order amount"]],
   order_refund_amount: [["refund amount"]],
+  platform_fee_amount: [["platform fee amount"], ["tiktok fee"], ["commission amount"]],
   created_time: [["created time"]],
 };
 
@@ -174,6 +176,7 @@ function buildFieldIndex(headerRow: unknown[]): FieldIndex {
     "subtotal_after_discount",
     "order_refund_amount", // before "order_amount"
     "order_amount",
+    "platform_fee_amount",
     "created_time",
   ];
 
@@ -255,9 +258,25 @@ type TiktokOrder = {
   orderId: string;
   status: string;
   orderAmountInclVat: number; // order-level (col V), taken once
+  /**
+   * Settled platform fee from Finance API (incl VAT components as returned).
+   * null → fall back to 12% × Order Amount + £0.50.
+   */
+  platformFeeInclVat: number | null;
   createdTime: string;
   lines: TiktokLine[];
 };
+
+function estimatedCommissionInclVat(orderAmountInclVat: number): number {
+  return TIKTOK_COMMISSION_RATE * orderAmountInclVat + TIKTOK_FIXED_FEE_PER_ORDER;
+}
+
+function commissionForOrder(order: TiktokOrder): number {
+  if (order.platformFeeInclVat != null && Number.isFinite(order.platformFeeInclVat)) {
+    return Math.max(0, order.platformFeeInclVat);
+  }
+  return estimatedCommissionInclVat(order.orderAmountInclVat);
+}
 
 export type TiktokPnL = {
   orders: TiktokOrder[];
@@ -315,6 +334,10 @@ export function computeTiktokPnl(rows: RawRow[]): TiktokPnL {
       subtotalAfterDiscount: getNum(row, idx, "subtotal_after_discount"),
     };
 
+    const feeCell = getCell(row, idx, "platform_fee_amount");
+    const feeRaw = feeCell === null || feeCell === undefined || feeCell === "" ? null : getNum(row, idx, "platform_fee_amount");
+    const platformFeeInclVat = feeRaw == null ? null : Math.abs(feeRaw);
+
     const existing = orderMap.get(orderId);
     if (existing) {
       existing.lines.push(line);
@@ -322,12 +345,22 @@ export function computeTiktokPnl(rows: RawRow[]): TiktokPnL {
       // blanks on continuation lines).
       const amt = getNum(row, idx, "order_amount");
       if (amt > existing.orderAmountInclVat) existing.orderAmountInclVat = amt;
+      if (existing.platformFeeInclVat == null && platformFeeInclVat != null) {
+        existing.platformFeeInclVat = platformFeeInclVat;
+      } else if (
+        platformFeeInclVat != null &&
+        existing.platformFeeInclVat != null &&
+        platformFeeInclVat > existing.platformFeeInclVat
+      ) {
+        existing.platformFeeInclVat = platformFeeInclVat;
+      }
       if (!existing.status && status) existing.status = status;
     } else {
       orderMap.set(orderId, {
         orderId,
         status,
         orderAmountInclVat: getNum(row, idx, "order_amount"),
+        platformFeeInclVat,
         createdTime: getStr(row, idx, "created_time"),
         lines: [line],
       });
@@ -374,7 +407,9 @@ export type TiktokDerivedTotals = {
   netRevenueInclVat: number;
   netSales: number; // ex-VAT
   cogs: number; // negative, ex-VAT
-  grossProfit: number; // netSales + cogs
+  shipping: number; // always 0 on TikTok (FBM shipping is Amazon-only)
+  handling: number; // negative non-VAT handling
+  grossProfit: number; // netSales + cogs + handling
 
   commissionInclVat: number; // positive total
   commissionExvat: number; // negative (cost)
@@ -422,7 +457,7 @@ export function deriveTiktokTotals(input: {
     grossOrderAmountInclVat += order.orderAmountInclVat;
     const orderRefund = order.lines.reduce((acc, l) => acc + l.refundInclVat, 0);
     refundsInclVat += orderRefund;
-    commissionInclVat += TIKTOK_COMMISSION_RATE * order.orderAmountInclVat + TIKTOK_FIXED_FEE_PER_ORDER;
+    commissionInclVat += commissionForOrder(order);
     for (const line of order.lines) {
       const net = line.qty - line.returns;
       bumpSku(skuNetUnits, lineKey(line), net);
@@ -437,8 +472,9 @@ export function deriveTiktokTotals(input: {
   const commissionExvat = -commissionExvatPos;
   const inputVatCommission = commissionInclVat * vatFraction;
 
-  // COGS
+  // COGS + handling (shipping is Amazon FBM-only)
   let cogsExVat = 0;
+  let handlingExVat = 0;
   let cogsVat = 0;
   let matchedSkus = 0;
   let unmatchedSkus = 0;
@@ -466,9 +502,10 @@ export function deriveTiktokTotals(input: {
       // conservative default; purchases input VAT is captured where the cost
       // already includes VAT).
     }
+    handlingExVat += -(Number(cv.handlingCost) || 0) * units;
   }
 
-  const grossProfit = netSales + cogsExVat;
+  const grossProfit = netSales + cogsExVat + handlingExVat;
   const totalTiktokFeesExvat = commissionExvat;
   const operatingProfit = grossProfit + totalTiktokFeesExvat;
 
@@ -484,6 +521,8 @@ export function deriveTiktokTotals(input: {
     netRevenueInclVat: round2(netRevenueInclVat),
     netSales: round2(netSales),
     cogs: round2(cogsExVat),
+    shipping: 0,
+    handling: round2(handlingExVat),
     grossProfit: round2(grossProfit),
 
     commissionInclVat: round2(commissionInclVat),
@@ -534,8 +573,7 @@ export function computeTiktokPerSku(input: {
   const skuDescriptions: Record<string, string> = {};
 
   for (const order of pnl.orders) {
-    const commissionOrderInclVat =
-      TIKTOK_COMMISSION_RATE * order.orderAmountInclVat + TIKTOK_FIXED_FEE_PER_ORDER;
+    const commissionOrderInclVat = commissionForOrder(order);
 
     const subtotalSum = order.lines.reduce((acc, l) => acc + Math.max(0, l.subtotalAfterDiscount), 0);
     const qtySum = order.lines.reduce((acc, l) => acc + Math.max(0, l.qty), 0);
@@ -575,17 +613,20 @@ export function computeTiktokPerSku(input: {
     const commissionInclVat = skuCommissionInclVat[sku] || 0;
     const commissionExvat = -(commissionInclVat / (1 + vatRate)); // negative cost
 
-    // COGS
+    // COGS + handling (shipping is Amazon FBM-only)
     const cv = costForSku(cogsLookup, sku, defaultDateIso);
     let cogs = 0;
+    const shippingCost = 0;
+    let handlingCost = 0;
     let costKnown = false;
     if (cv && units > 0) {
       costKnown = true;
       const unitNet = cv.includesVat && vatRate > 0 ? cv.unitCost / (1 + vatRate) : cv.unitCost;
       cogs = -unitNet * units;
+      handlingCost = -(Number(cv.handlingCost) || 0) * units;
     }
 
-    const grossProfit = netSales + cogs;
+    const grossProfit = netSales + cogs + shippingCost + handlingCost;
     const grossMargin = netSales !== 0 ? grossProfit / netSales : 0;
     const totalAmazonFeesExvat = commissionExvat; // only the TikTok commission
     const netProfit = grossProfit + totalAmazonFeesExvat;
@@ -603,6 +644,8 @@ export function computeTiktokPerSku(input: {
       promoRebates: 0,
 
       cogs: round2(cogs),
+      shippingCost: round2(shippingCost),
+      handlingCost: round2(handlingCost),
       sellingFeesExvat: round2(commissionExvat),
       fbaFeesExvat: 0,
       otherTxFeesExvat: 0,

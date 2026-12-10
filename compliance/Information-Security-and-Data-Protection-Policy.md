@@ -8,7 +8,7 @@
 **Effective date:** 8 June 2026
 **Next review:** 8 June 2027 (reviewed at least annually and after any major change or incident)
 
-> This policy governs how Aayat protects information and personal data across its systems, with specific reference to the **Aayat Profitability Portal** ("the Portal") and its integrations with e‑commerce platforms including **TikTok Shop**, Amazon and Temu.
+> This policy governs how Aayat protects information and personal data across its systems, with specific reference to the **Daybook** ("the Portal") and its integrations with e‑commerce platforms including **TikTok Shop**, Amazon and Temu.
 
 ---
 
