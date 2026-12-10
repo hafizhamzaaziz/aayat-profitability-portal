@@ -67,6 +67,8 @@ type Input = {
     pnl: {
       settlementNet: number;
       purchaseCost: number;
+      shippingCost?: number;
+      handlingCost?: number;
       netProfit: number;
       coreOperatingProfit?: number;
       adjustmentsNet?: number;
@@ -431,6 +433,16 @@ function ReportPdf({ data, footerLogoDataUrl }: { data: Input; footerLogoDataUrl
                     currency={data.currency}
                     label="Your Purchase Cost (excl. VAT)"
                     value={-Math.abs(data.breakdown.pnl.purchaseCost)}
+                  />
+                  <MetricRow
+                    currency={data.currency}
+                    label="Shipping Cost FBM (ex VAT)"
+                    value={-Math.abs(Number(data.breakdown.pnl.shippingCost || 0))}
+                  />
+                  <MetricRow
+                    currency={data.currency}
+                    label="Handling Cost (non-VAT)"
+                    value={-Math.abs(Number(data.breakdown.pnl.handlingCost || 0))}
                   />
                   <MetricRow
                     currency={data.currency}

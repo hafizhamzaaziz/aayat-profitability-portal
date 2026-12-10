@@ -76,7 +76,15 @@ function loadAdReportSync(path: string): AdReport {
     if (!sku) blank += amt;
     else spendBySku[sku] = (spendBySku[sku] || 0) + amt;
   }
-  return { spendBySku, blankSkuSpend: blank, totalSpend: total, sourceFilename: "Campaign.csv", spendColumn: "Total cost", skuCount: Object.keys(spendBySku).length };
+  return {
+    spendBySku,
+    blankSkuSpend: blank,
+    blankSkuRows: blank > 0 ? [{ productName: "", spend: blank }] : [],
+    totalSpend: total,
+    sourceFilename: "Campaign.csv",
+    spendColumn: "Total cost",
+    skuCount: Object.keys(spendBySku).length,
+  };
 }
 
 const txRows = readXlsxRows(TX_PATH);

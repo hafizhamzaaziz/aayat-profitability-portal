@@ -7,7 +7,7 @@
 
 ## 1. Introduction
 
-This Privacy Policy explains how Aayat ("we", "us", "our") collects, uses, stores and protects personal data in connection with the operation of our e‑commerce shops and our internal profitability‑reporting tool, the **Aayat Profitability Portal** ("the Portal"). We are committed to protecting personal data and handling it in accordance with the **UK GDPR** and the **Data Protection Act 2018**.
+This Privacy Policy explains how Aayat ("we", "us", "our") collects, uses, stores and protects personal data in connection with the operation of our e‑commerce shops and our internal profitability‑reporting tool, the **Daybook** ("the Portal"). We are committed to protecting personal data and handling it in accordance with the **UK GDPR** and the **Data Protection Act 2018**.
 
 ## 2. Scope
 

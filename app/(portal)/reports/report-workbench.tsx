@@ -5,16 +5,21 @@ import { createPortal } from "react-dom";
 import Papa from "papaparse";
 import * as XLSX from "xlsx";
 import { createClient } from "@/lib/supabase/client";
+import { fetchAllRows } from "@/lib/supabase/fetch-all";
+import { loadTemuGoodsToSkuIds } from "@/lib/reports/temu-goods-map";
+import { refreshInventorySalesAndDailySales } from "@/lib/inventory/refresh-sales";
 import { pushClientNotification } from "@/lib/notifications/client";
 import { applyCogsVersion } from "@/lib/cogs/apply-cogs-version";
 import { deriveReportWarnings, validateBreakdown, validatePeriodRange } from "@/lib/reports/guardrails";
 import { decideManualSave } from "@/lib/reports/report-source";
 import FileDropzone from "@/components/ui/file-dropzone";
+import PeriodPresetBar from "@/components/ui/period-preset-bar";
+import { resolvePeriod, type PeriodPreset } from "@/lib/utils/period-presets";
 import { computeAmazonPnl, deriveTotals, applyAdReportOverride } from "@/lib/reports/amazon-pnl";
 import { computePerSku } from "@/lib/reports/per-sku";
 import { computeTemuPnl, deriveTemuTotals, computeTemuPerSku, type TemuAdOverride } from "@/lib/reports/temu-pnl";
 import { computeTiktokPnl, deriveTiktokTotals, computeTiktokPerSku } from "@/lib/reports/tiktok-pnl";
-import { loadAdReport } from "@/lib/reports/ad-report";
+import { applyBlankAdSkuMappings, loadAdReport } from "@/lib/reports/ad-report";
 import { loadTemuAdReport, allocateTemuAds, type TemuAdReport } from "@/lib/reports/temu-ad-report";
 import { buildBridgedCogsLookup } from "@/lib/reports/cogs-lookup";
 import { AMAZON_METHODOLOGY_ID, TEMU_METHODOLOGY_ID, TIKTOK_METHODOLOGY_ID } from "@/lib/reports/methodology";
@@ -26,6 +31,10 @@ import {
 } from "@/lib/reports/expense-ledger";
 import type { AdReport, SkuLine } from "@/lib/reports/types";
 import PerSkuTable, { type PerSkuRow } from "@/components/reports/per-sku-table";
+import BlankAdSkuModal, {
+  draftsFromBlankRows,
+  type BlankAdSkuDraft,
+} from "@/components/reports/blank-ad-sku-modal";
 
 type Platform = "amazon" | "temu" | "tiktok";
 
@@ -37,6 +46,8 @@ type MissingCostDraft = {
   productName: string;
   unitCost: string;
   includesVat: boolean;
+  shippingCost: string;
+  handlingCost: string;
   effectiveFrom: string;
 };
 
@@ -62,6 +73,8 @@ type CalculationPreview = {
     pnl: {
       settlementNet: number;
       purchaseCost: number;
+      shippingCost: number;
+      handlingCost: number;
       netProfit: number;
       /** Optional Temu bridge: sales-led operating profit before adjustment bucket. */
       coreOperatingProfit?: number;
@@ -83,6 +96,7 @@ type CalculationPreview = {
       sourceFilename: string;
     } | null;
     methodologyId?: string;
+    salesVatNote?: string;
     manualNotesPdf?: string;
     perSkuRollup?: {
       marketplaceNetProfitSum: number;
@@ -107,6 +121,8 @@ type CalculationPreview = {
 type CogsVersion = {
   unitCost: number;
   includesVat: boolean;
+  shippingCost: number;
+  handlingCost: number;
   effectiveFrom: string;
 };
 
@@ -151,7 +167,15 @@ function applyZeroVatPresentation(result: CalculationPreview, vatRatePct: number
     totalFees: uplift(result.totalFees),
     outputVat: 0,
     inputVat: 0,
-    netProfit: Number((upliftedSettlement - result.breakdown.pnl.purchaseCost - expensesNet).toFixed(2)),
+    netProfit: Number(
+      (
+        upliftedSettlement -
+        result.breakdown.pnl.purchaseCost -
+        (result.breakdown.pnl.shippingCost || 0) -
+        (result.breakdown.pnl.handlingCost || 0) -
+        expensesNet
+      ).toFixed(2)
+    ),
     breakdown: {
       ...result.breakdown,
       summaryLines: result.breakdown.summaryLines.map((line) => ({ ...line, value: uplift(line.value) })),
@@ -160,7 +184,15 @@ function applyZeroVatPresentation(result: CalculationPreview, vatRatePct: number
       pnl: {
         ...result.breakdown.pnl,
         settlementNet: upliftedSettlement,
-        netProfit: Number((upliftedSettlement - result.breakdown.pnl.purchaseCost - expensesNet).toFixed(2)),
+        netProfit: Number(
+          (
+            upliftedSettlement -
+            result.breakdown.pnl.purchaseCost -
+            (result.breakdown.pnl.shippingCost || 0) -
+            (result.breakdown.pnl.handlingCost || 0) -
+            expensesNet
+          ).toFixed(2)
+        ),
       },
       vat: {
         outputVat: 0,
@@ -362,9 +394,19 @@ function processTemu(input: {
 
   // Engine expects lowercase keys; portal stores uppercase. Mirror what
   // processAmazon does.
-  const portalCogsLookup = new Map<string, { unitCost: number; includesVat: boolean; effectiveFrom: string }[]>();
+  const portalCogsLookup = new Map<
+    string,
+    { unitCost: number; includesVat: boolean; shippingCost: number; handlingCost: number; effectiveFrom: string }[]
+  >();
   cogsLookup.forEach((versions, sku) => {
-    portalCogsLookup.set(String(sku).toLowerCase(), versions.map((v) => ({ ...v })));
+    portalCogsLookup.set(
+      String(sku).toLowerCase(),
+      versions.map((v) => ({
+        ...v,
+        shippingCost: v.shippingCost || 0,
+        handlingCost: v.handlingCost || 0,
+      }))
+    );
   });
 
   // Build the ads-report override (account-level total + per-SKU bucketed
@@ -403,6 +445,8 @@ function processTemu(input: {
   });
 
   const purchaseCost = -totals.cogs; // positive
+  const shippingCost = -(totals.shipping || 0);
+  const handlingCost = -(totals.handling || 0);
 
   // ---- Missing-SKU + COGS snapshot from per-SKU lines ----
   const missingSet = new Set<string>();
@@ -481,7 +525,7 @@ function processTemu(input: {
   const netProfit = round2(operatingProfit - expenses.net);
   const marketplaceNetProfit = round2(operatingProfit);
   const coreOperatingProfit = round2(
-    totals.netSales + totals.cogs + totals.serviceFeesExvat + totals.advertisingExvat
+    totals.netSales + totals.cogs + (totals.handling || 0) + totals.serviceFeesExvat + totals.advertisingExvat
   );
   const adjustmentsNet = round2(totals.operatingProfit - coreOperatingProfit);
 
@@ -510,6 +554,8 @@ function processTemu(input: {
       pnl: {
         settlementNet: round2(settlementNet),
         purchaseCost: round2(purchaseCost),
+        shippingCost: round2(shippingCost),
+        handlingCost: round2(handlingCost),
         netProfit,
         coreOperatingProfit,
         adjustmentsNet,
@@ -580,9 +626,19 @@ function processTikTok(input: {
   const aoa = rowsToAoa(rows);
   const pnl = computeTiktokPnl(aoa);
 
-  const portalCogsLookup = new Map<string, { unitCost: number; includesVat: boolean; effectiveFrom: string }[]>();
+  const portalCogsLookup = new Map<
+    string,
+    { unitCost: number; includesVat: boolean; shippingCost: number; handlingCost: number; effectiveFrom: string }[]
+  >();
   cogsLookup.forEach((versions, sku) => {
-    portalCogsLookup.set(String(sku).toLowerCase(), versions.map((v) => ({ ...v })));
+    portalCogsLookup.set(
+      String(sku).toLowerCase(),
+      versions.map((v) => ({
+        ...v,
+        shippingCost: v.shippingCost || 0,
+        handlingCost: v.handlingCost || 0,
+      }))
+    );
   });
 
   const totals = deriveTiktokTotals({
@@ -599,6 +655,8 @@ function processTikTok(input: {
   });
 
   const purchaseCost = -totals.cogs; // positive
+  const shippingCost = -(totals.shipping || 0);
+  const handlingCost = -(totals.handling || 0);
 
   // ---- Missing-SKU + COGS snapshot from per-SKU lines ----
   const missingSet = new Set<string>();
@@ -662,6 +720,8 @@ function processTikTok(input: {
       pnl: {
         settlementNet: round2(settlementNet),
         purchaseCost: round2(purchaseCost),
+        shippingCost: round2(shippingCost),
+        handlingCost: round2(handlingCost),
         netProfit,
       },
       vat: {
@@ -724,34 +784,12 @@ function rowsToAoa(rows: RowData[]): unknown[][] {
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
 
-/**
- * Load the canonical Goods ID → list of Temu SKU IDs map from
- * `sku_mappings` joined to `sku_catalog.temu_goods_id`. Used by the Temu
- * ads-report allocator to bucket spend by parent listing.
- */
+/** Goods ID → Temu SKU IDs, including SKUs ticked onto an Amazon listing row. */
 async function loadGoodsToSkuIdsMap(
   supabase: ReturnType<typeof createClient>,
   accountId: string
 ): Promise<Map<string, string[]>> {
-  const out = new Map<string, string[]>();
-  const { data, error } = await supabase
-    .from("sku_mappings")
-    .select("temu_sku_id, sku_catalog:sku_catalog_id(temu_goods_id)")
-    .eq("account_id", accountId);
-  if (error) return out;
-  (data || []).forEach((row) => {
-    const rec = row as unknown as {
-      temu_sku_id: string | null;
-      sku_catalog?: { temu_goods_id?: string | null } | null;
-    };
-    const skuId = String(rec.temu_sku_id || "").trim().toLowerCase();
-    const goodsId = String(rec.sku_catalog?.temu_goods_id || "").trim();
-    if (!skuId || !goodsId) return;
-    const list = out.get(goodsId) || [];
-    if (!list.includes(skuId)) list.push(skuId);
-    out.set(goodsId, list);
-  });
-  return out;
+  return loadTemuGoodsToSkuIds(supabase, accountId);
 }
 
 /**
@@ -779,7 +817,7 @@ function processAmazon(input: {
   const headers = rows.length > 0 ? Object.keys(rows[0]) : [];
   const aoa: unknown[][] = [headers, ...rows.map((r) => headers.map((h) => r[h]))];
 
-  const pnl = computeAmazonPnl(aoa);
+  const pnl = computeAmazonPnl(aoa, { vatRatePct });
 
   let adsOverride: NonNullable<CalculationPreview["breakdown"]["adsOverride"]> | null = null;
   if (adReport) {
@@ -794,9 +832,19 @@ function processAmazon(input: {
   }
 
   // Build a portal-shaped CogsLookup from the workbench-side map.
-  const portalCogsLookup = new Map<string, { unitCost: number; includesVat: boolean; effectiveFrom: string }[]>();
+  const portalCogsLookup = new Map<
+    string,
+    { unitCost: number; includesVat: boolean; shippingCost: number; handlingCost: number; effectiveFrom: string }[]
+  >();
   cogsLookup.forEach((versions, sku) => {
-    portalCogsLookup.set(sku.toLowerCase(), versions.map((v) => ({ ...v })));
+    portalCogsLookup.set(
+      sku.toLowerCase(),
+      versions.map((v) => ({
+        ...v,
+        shippingCost: v.shippingCost || 0,
+        handlingCost: v.handlingCost || 0,
+      }))
+    );
   });
 
   const totals = deriveTotals({
@@ -867,7 +915,9 @@ function processAmazon(input: {
   const settlementValue = settlementNet + outputVat - inputVatFees;
 
   const purchaseCost = -totals.cogs; // positive
-  const netProfit = settlementNet - purchaseCost - expenses.net;
+  const shippingCost = -totals.shipping;
+  const handlingCost = -totals.handling;
+  const netProfit = settlementNet - purchaseCost - shippingCost - handlingCost - expenses.net;
   const marketplaceNetProfit = Number(totals.operatingProfit.toFixed(2));
   const unitsSold = Object.values(pnl.skuUnits).reduce((a, u) => a + Math.max(0, u), 0);
 
@@ -912,6 +962,8 @@ function processAmazon(input: {
       pnl: {
         settlementNet,
         purchaseCost,
+        shippingCost,
+        handlingCost,
         netProfit,
       },
       vat: {
@@ -921,6 +973,7 @@ function processAmazon(input: {
         finalVat,
       },
       adsOverride,
+      ...(pnl.salesVatNote ? { salesVatNote: pnl.salesVatNote } : {}),
       methodologyId: AMAZON_METHODOLOGY_ID,
       perSkuRollup: {
         marketplaceNetProfitSum: marketplaceNetProfit,
@@ -946,9 +999,11 @@ function processAmazon(input: {
 }
 
 export default function ReportWorkbench({ account, canProcess }: Props) {
+  const initialPeriod = resolvePeriod({ preset: "mtd" });
   const [platform, setPlatform] = useState<Platform>("amazon");
-  const [periodStart, setPeriodStart] = useState("");
-  const [periodEnd, setPeriodEnd] = useState("");
+  const [periodPreset, setPeriodPreset] = useState<PeriodPreset>("mtd");
+  const [periodStart, setPeriodStart] = useState(initialPeriod.from);
+  const [periodEnd, setPeriodEnd] = useState(initialPeriod.to);
   const [tiktokSyncing, setTiktokSyncing] = useState(false);
   const [headers, setHeaders] = useState<string[]>([]);
   const [rows, setRows] = useState<RowData[]>([]);
@@ -980,8 +1035,23 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
   const [missingDrafts, setMissingDrafts] = useState<MissingCostDraft[]>([]);
   const [savingMissing, setSavingMissing] = useState(false);
   const [missingError, setMissingError] = useState<string | null>(null);
+  // Blank-SKU ads mapping modal: product names from the ads CSV that have
+  // spend but no Advertised product SKU. User enters SKUs so attribution stays accurate.
+  const [blankAdModalOpen, setBlankAdModalOpen] = useState(false);
+  const [blankAdDrafts, setBlankAdDrafts] = useState<BlankAdSkuDraft[]>([]);
+  const [blankAdPending, setBlankAdPending] = useState<AdReport | null>(null);
+  const [blankAdError, setBlankAdError] = useState<string | null>(null);
+  const [applyingBlankAds, setApplyingBlankAds] = useState(false);
 
   const currency = account.currency || "£";
+
+  const blankAdSkuSuggestions = useMemo(() => {
+    const source = blankAdPending || adReport;
+    if (!source) return [] as string[];
+    return Object.keys(source.spendBySku)
+      .map((sku) => sku.toUpperCase())
+      .sort((a, b) => a.localeCompare(b));
+  }, [adReport, blankAdPending]);
 
   const canCalculate = useMemo(() => {
     return (
@@ -1109,6 +1179,13 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
         orderCount?: number;
         lineCount?: number;
         shopName?: string | null;
+        finance?: {
+          ok?: boolean;
+          warning?: string | null;
+          feesMatched?: number;
+          estimatedOrders?: number;
+          statementCount?: number;
+        };
       };
       if (!res.ok || !data.ok) {
         throw new Error(data.error || `Sync failed (${res.status}).`);
@@ -1130,13 +1207,49 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
       const genericSku = autoPickHeader(nextHeaders, ["sku", "asin", "itemid", "reference"]);
       setSkuCol(tiktokSku || genericSku);
       setQtyCol(autoPickHeader(nextHeaders, ["qty", "quantity", "units"]));
+      const feeMatched = data.finance?.feesMatched ?? 0;
+      const estimated = data.finance?.estimatedOrders ?? 0;
+      const financeNote = data.finance?.warning
+        ? ` Finance fees unavailable (${data.finance.warning.slice(0, 160)}) — using 12%+£0.50 estimate.`
+        : feeMatched > 0
+          ? ` Settled fees on ${feeMatched} order(s)${estimated ? `; ${estimated} still estimated` : ""}.`
+          : ` No settled Finance rows yet — using 12%+£0.50 estimate.`;
       setMessage(
-        `Pulled ${data.orderCount ?? 0} TikTok orders (${data.lineCount ?? parsedRows.length} SKU lines). Review and run the calculation.`
+        `Pulled ${data.orderCount ?? 0} TikTok orders (${data.lineCount ?? parsedRows.length} SKU lines).${financeNote} Review and run the calculation.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "TikTok sync failed.");
     } finally {
       setTiktokSyncing(false);
+    }
+  };
+
+  const openBlankAdModal = (parsed: AdReport) => {
+    setBlankAdPending(parsed);
+    setBlankAdDrafts(draftsFromBlankRows(parsed.blankSkuRows));
+    setBlankAdError(null);
+    setBlankAdModalOpen(true);
+  };
+
+  const commitAdReport = (parsed: AdReport) => {
+    setAdReport(parsed);
+    setAdFileName(parsed.sourceFilename);
+    setBlankAdPending(null);
+    setBlankAdDrafts([]);
+    setBlankAdModalOpen(false);
+    setBlankAdError(null);
+    if (parsed.totalSpend === 0) {
+      setAdLoadError(
+        "Ads report parsed, but the spend column was empty. Check the file before processing."
+      );
+    } else if (parsed.blankSkuSpend > 0) {
+      setMessage(
+        `Ads report loaded — ${parsed.skuCount} SKUs matched, ${currency}${parsed.blankSkuSpend.toFixed(2)} still unassigned (no SKU).`
+      );
+    } else {
+      setMessage(
+        `Ads report loaded — ${parsed.skuCount} SKUs, ${currency}${parsed.totalSpend.toFixed(2)} total (ex-VAT).`
+      );
     }
   };
 
@@ -1151,8 +1264,14 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
     setMessage(null);
     try {
       const parsed = await loadAdReport(file);
-      setAdReport(parsed);
       setAdFileName(file.name);
+      if (parsed.blankSkuRows.length > 0) {
+        // Attach the parsed report first so Clear/summary work, then open mapping.
+        setAdReport(parsed);
+        openBlankAdModal(parsed);
+      } else {
+        commitAdReport(parsed);
+      }
       if (parsed.totalSpend === 0) {
         setAdLoadError(
           "Ads report parsed, but the spend column was empty. Check the file before processing."
@@ -1166,10 +1285,56 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
     }
   };
 
+  const setBlankAdDraft = (index: number, patch: Partial<BlankAdSkuDraft>) => {
+    setBlankAdDrafts((prev) => prev.map((draft, i) => (i === index ? { ...draft, ...patch } : draft)));
+  };
+
+  const applyBlankAdMappings = () => {
+    const source = blankAdPending || adReport;
+    if (!source) {
+      setBlankAdModalOpen(false);
+      return;
+    }
+    const mapped = blankAdDrafts.filter((d) => d.sku.trim());
+    if (mapped.length === 0) {
+      setBlankAdError("Enter at least one SKU, or choose Keep unassigned.");
+      return;
+    }
+    setApplyingBlankAds(true);
+    setBlankAdError(null);
+    try {
+      const next = applyBlankAdSkuMappings(
+        source,
+        mapped.map((d) => ({ productName: d.productName, sku: d.sku }))
+      );
+      commitAdReport(next);
+      if (next.blankSkuRows.length > 0) {
+        // Still some unmapped — leave modal closed; user can reopen via Map blank SKUs.
+      }
+    } finally {
+      setApplyingBlankAds(false);
+    }
+  };
+
+  const keepBlankAdsUnassigned = () => {
+    const source = blankAdPending || adReport;
+    if (source) commitAdReport(source);
+    else {
+      setBlankAdModalOpen(false);
+      setBlankAdPending(null);
+      setBlankAdDrafts([]);
+      setBlankAdError(null);
+    }
+  };
+
   const clearAdReport = () => {
     setAdReport(null);
     setAdFileName("");
     setAdLoadError(null);
+    setBlankAdModalOpen(false);
+    setBlankAdPending(null);
+    setBlankAdDrafts([]);
+    setBlankAdError(null);
   };
 
   const onTemuAdFileChange = async (file: File | null) => {
@@ -1218,6 +1383,8 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
         productName: descBySku.get(upper) || "",
         unitCost: "",
         includesVat: false,
+        shippingCost: "",
+        handlingCost: "",
         effectiveFrom: defaultEffective,
       };
     });
@@ -1255,6 +1422,8 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
             sku: draft.sku,
             unitCost: draft.cost,
             includesVat: draft.includesVat,
+            shippingCost: Number(draft.shippingCost || 0),
+            handlingCost: Number(draft.handlingCost || 0),
             effectiveFrom: draft.effectiveFrom,
           },
           { skipRecalc: true }
@@ -1306,12 +1475,16 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
       // run on Temu reports.
       const goodsToSkuIds = platform === "temu" ? await loadGoodsToSkuIdsMap(supabase, account.id) : new Map<string, string[]>();
 
-      const { data: ledgerRowsRaw } = await supabase
-        .from("expense_ledger")
-        .select("id, account_id, description, expense_date, amount, includes_vat, marketplace, expense_type, recurring_end_date")
-        .eq("account_id", account.id)
-        .lte("expense_date", periodEnd)
-        .or(`recurring_end_date.is.null,recurring_end_date.gte.${periodStart}`);
+      const { data: ledgerRowsRaw } = await fetchAllRows<ExpenseLedgerRow>((from, to) =>
+        supabase
+          .from("expense_ledger")
+          .select("id, account_id, description, expense_date, amount, includes_vat, marketplace, expense_type, recurring_end_date")
+          .eq("account_id", account.id)
+          .lte("expense_date", periodEnd)
+          .or(`recurring_end_date.is.null,recurring_end_date.gte.${periodStart}`)
+          .order("expense_date", { ascending: true })
+          .range(from, to)
+      );
       const expenseOccurrences = computeExpenseOccurrencesForPeriod({
         rows: (ledgerRowsRaw || []) as ExpenseLedgerRow[],
         platform,
@@ -1356,8 +1529,7 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
       if (breakdownError) throw new Error(breakdownError);
 
       setPreview(result);
-      setWarnings(
-        deriveReportWarnings({
+      const nextWarnings = deriveReportWarnings({
           missingSkus: result.missingSkus,
           missingSkusWithSales: result.diagnostics?.missingSkusWithSales,
           netProfit: result.netProfit,
@@ -1395,8 +1567,10 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
                 adSkusUnmatched: result.diagnostics.adSkusUnmatched,
               }
             : undefined,
-        })
-      );
+      });
+      const salesVatNote = (result.breakdown as { salesVatNote?: string }).salesVatNote;
+      if (salesVatNote) nextWarnings.push(salesVatNote);
+      setWarnings(nextWarnings);
       setMessage("Calculation complete. Review and save report.");
 
       // Surface a cost-entry modal for any report SKU that has no COGS row for
@@ -1552,6 +1726,8 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
           promo_rebates: line.promoRebates,
           net_sales: line.netSales,
           cogs: line.cogs,
+          shipping_cost: line.shippingCost,
+          handling_cost: line.handlingCost,
           selling_fees_exvat: line.sellingFeesExvat,
           fba_fees_exvat: line.fbaFeesExvat,
           other_tx_fees_exvat: line.otherTxFeesExvat,
@@ -1712,7 +1888,7 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
       // (Overview & Velocity, monthly accumulator) reflects the just-uploaded
       // transactions on its very next load — without re-scanning JSONB.
       try {
-        await supabase.rpc("refresh_inventory_sales_facts", { p_account_id: account.id });
+        await refreshInventorySalesAndDailySales(supabase, account.id);
       } catch {
         /* non-fatal: cache will refresh on next report save */
       }
@@ -1749,6 +1925,26 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
       ) : null}
 
       <div className="grid gap-3 rounded-2xl border border-slate-200 bg-white p-4 md:grid-cols-4">
+        <div className="md:col-span-4">
+          <PeriodPresetBar
+            value={periodPreset}
+            from={periodStart}
+            to={periodEnd}
+            disabled={!canProcess}
+            onPreset={(next) => {
+              setPeriodPreset(next);
+              if (next === "custom") return;
+              const resolved = resolvePeriod({ preset: next });
+              setPeriodStart(resolved.from);
+              setPeriodEnd(resolved.to);
+            }}
+            onCustomChange={(from, to) => {
+              setPeriodPreset("custom");
+              setPeriodStart(from);
+              setPeriodEnd(to);
+            }}
+          />
+        </div>
         <div>
           <label className="mb-1 block text-sm font-medium text-slate-700">Platform</label>
           <select
@@ -1768,7 +1964,10 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
           <input
             type="date"
             value={periodStart}
-            onChange={(event) => setPeriodStart(event.target.value)}
+            onChange={(event) => {
+              setPeriodPreset("custom");
+              setPeriodStart(event.target.value);
+            }}
             className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
             disabled={!canProcess}
           />
@@ -1779,14 +1978,41 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
           <input
             type="date"
             value={periodEnd}
-            onChange={(event) => setPeriodEnd(event.target.value)}
+            onChange={(event) => {
+              setPeriodPreset("custom");
+              setPeriodEnd(event.target.value);
+            }}
             className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
             disabled={!canProcess}
           />
         </div>
 
+        {platform === "tiktok" ? (
+          <div className="md:col-span-2 rounded-xl border border-[var(--md-primary)]/30 bg-[var(--md-primary)]/5 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-sm font-semibold text-slate-800">Pull from TikTok Shop API</p>
+                <p className="text-xs text-slate-500">
+                  No CSV needed. Uses the shop connected in Settings for this account. Set the period above,
+                  then sync.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void syncFromTiktok()}
+                disabled={!canProcess || tiktokSyncing || !periodStart || !periodEnd}
+                className="rounded-xl bg-[var(--md-primary)] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+              >
+                {tiktokSyncing ? "Syncing from TikTok…" : "Sync orders from TikTok"}
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         <div>
-          <label className="mb-1 block text-sm font-medium text-slate-700">Transaction File</label>
+          <label className="mb-1 block text-sm font-medium text-slate-700">
+            {platform === "tiktok" ? "Or upload a TikTok export (optional)" : "Transaction File"}
+          </label>
           <FileDropzone
             accept=".csv,.xlsx"
             onFileSelect={(file) => void onFileChange(file)}
@@ -1795,22 +2021,6 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
             hint="CSV or XLSX"
             selectedFileName={fileName || undefined}
           />
-          {platform === "tiktok" ? (
-            <div className="mt-2">
-              <button
-                type="button"
-                onClick={() => void syncFromTiktok()}
-                disabled={!canProcess || tiktokSyncing || !periodStart || !periodEnd}
-                className="w-full rounded-xl border border-[var(--md-primary)] px-3 py-2 text-sm font-semibold text-[var(--md-primary)] disabled:opacity-50"
-              >
-                {tiktokSyncing ? "Syncing from TikTok…" : "Sync orders from TikTok"}
-              </button>
-              <p className="mt-1 text-xs text-slate-500">
-                Pulls orders for the selected period directly from TikTok Shop (no file needed). Connect the
-                shop first in Settings.
-              </p>
-            </div>
-          ) : null}
         </div>
       </div>
 
@@ -1903,8 +2113,20 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
                   {adReport.blankSkuSpend.toFixed(2)}
                 </div>
               </div>
-              <div className="md:col-span-3 text-[11px] text-slate-500">
-                Spend column: <span className="font-mono">{adReport.spendColumn}</span>. Reprocess after upload to refresh totals.
+              <div className="md:col-span-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                <span>
+                  Spend column: <span className="font-mono">{adReport.spendColumn}</span>. Reprocess after
+                  upload to refresh totals.
+                </span>
+                {adReport.blankSkuRows.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => openBlankAdModal(adReport)}
+                    className="rounded-lg bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800"
+                  >
+                    Map blank SKUs ({adReport.blankSkuRows.length})
+                  </button>
+                ) : null}
               </div>
             </div>
           ) : null}
@@ -2056,6 +2278,20 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
               <p className="text-xl font-semibold">{currency}{preview.totalCogs.toFixed(2)}</p>
             </div>
             <div className="rounded-2xl bg-slate-50 p-4">
+              <p className="text-xs text-slate-500">Total Shipping FBM (ex VAT)</p>
+              <p className="text-xl font-semibold">
+                {currency}
+                {Math.abs(Number(preview.breakdown?.pnl?.shippingCost || 0)).toFixed(2)}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-slate-50 p-4">
+              <p className="text-xs text-slate-500">Total Handling (non-VAT)</p>
+              <p className="text-xl font-semibold">
+                {currency}
+                {Math.abs(Number(preview.breakdown?.pnl?.handlingCost || 0)).toFixed(2)}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-slate-50 p-4">
               <p className="text-xs text-slate-500">Total Fees</p>
               <p className="text-xl font-semibold">{currency}{preview.totalFees.toFixed(2)}</p>
             </div>
@@ -2172,6 +2408,19 @@ export default function ReportWorkbench({ account, canProcess }: Props) {
           onSave={() => void saveMissingCosts()}
         />
       ) : null}
+
+      {blankAdModalOpen ? (
+        <BlankAdSkuModal
+          currency={currency}
+          drafts={blankAdDrafts}
+          skuSuggestions={blankAdSkuSuggestions}
+          applying={applyingBlankAds}
+          error={blankAdError}
+          onDraftChange={setBlankAdDraft}
+          onClose={keepBlankAdsUnassigned}
+          onApply={applyBlankAdMappings}
+        />
+      ) : null}
     </div>
   );
 }
@@ -2241,9 +2490,11 @@ function MissingCogsModal({
                 <tr>
                   <th className="px-3 py-2">SKU</th>
                   <th className="px-3 py-2">Product / Description</th>
-                  <th className="px-3 py-2 w-32">Unit Cost ({currency})</th>
+                  <th className="px-3 py-2 w-28">Unit Cost ({currency})</th>
                   <th className="px-3 py-2">Includes VAT</th>
-                  <th className="px-3 py-2 w-44">Effective From</th>
+                  <th className="px-3 py-2 w-28">Shipping FBM</th>
+                  <th className="px-3 py-2 w-28">Handling</th>
+                  <th className="px-3 py-2 w-40">Effective From</th>
                 </tr>
               </thead>
               <tbody>
@@ -2279,6 +2530,30 @@ function MissingCogsModal({
                         />
                         VAT included
                       </label>
+                    </td>
+                    <td className="px-3 py-2">
+                      <input
+                        value={draft.shippingCost}
+                        onChange={(e) => onDraftChange(index, { shippingCost: e.target.value })}
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        placeholder="0.00"
+                        title="FBM only, entered ex VAT (system reclaims VAT like unit cost)"
+                        className="w-full rounded-lg border border-slate-300 px-2 py-1"
+                      />
+                    </td>
+                    <td className="px-3 py-2">
+                      <input
+                        value={draft.handlingCost}
+                        onChange={(e) => onDraftChange(index, { handlingCost: e.target.value })}
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        placeholder="0.00"
+                        title="FBA + FBM — non-VAT, no reclaim"
+                        className="w-full rounded-lg border border-slate-300 px-2 py-1"
+                      />
                     </td>
                     <td className="px-3 py-2">
                       <input

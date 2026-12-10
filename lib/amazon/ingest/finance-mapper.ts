@@ -379,8 +379,17 @@ function mapShipmentEvent(ev: ShipmentEvent, kind: "Order" | "Refund"): CsvRow[]
  */
 function mapServiceFeeEvent(ev: ServiceFeeEvent): CsvRow | null {
   const reason = String(ev.FeeReason || "").toLowerCase();
+  const feeDescription = String(ev.FeeDescription || "").toLowerCase();
+  // Match against both fields — Amazon often leaves FeeReason blank/generic
+  // and puts "FBA Inventory Storage Fee" only in FeeDescription.
+  const haystack = `${reason} ${feeDescription}`;
   // Cost of Advertising comes from the separate Ads report.
-  if (reason.includes("advertising") || reason.includes("ppc") || reason.includes("sponsored")) {
+  if (
+    haystack.includes("advertising") ||
+    haystack.includes("cost of advertising") ||
+    haystack.includes("ppc") ||
+    haystack.includes("sponsored")
+  ) {
     return null;
   }
 
@@ -389,19 +398,22 @@ function mapServiceFeeEvent(ev: ServiceFeeEvent): CsvRow | null {
 
   const sku = decodeHtmlEntities(ev.SellerSKU);
   const orderIdDecoded = decodeHtmlEntities(ev.AmazonOrderId);
-  const description = decodeHtmlEntities(ev.FeeReason || ev.FeeDescription);
+  const description = decodeHtmlEntities(ev.FeeDescription || ev.FeeReason);
 
   // Decide which engine bucket this fee belongs to.
   let rowType: string = "Service Fee";
   if (
-    reason.includes("fba inventory") ||
-    reason.includes("fba storage") ||
-    reason.includes("long term storage") ||
-    reason.includes("monthly inventory") ||
-    reason.includes("storage fee") ||
-    reason.includes("aged inventory") ||
-    reason.includes("removal fee") ||
-    reason.includes("disposal fee")
+    haystack.includes("fba inventory") ||
+    haystack.includes("fba storage") ||
+    haystack.includes("inventory storage") ||
+    haystack.includes("long term storage") ||
+    haystack.includes("monthly inventory") ||
+    haystack.includes("storage fee") ||
+    haystack.includes("aged inventory") ||
+    haystack.includes("removal fee") ||
+    haystack.includes("disposal fee") ||
+    haystack.includes("inbound transportation") ||
+    haystack.includes("fba return fee")
   ) {
     rowType = "FBA Inventory Fee";
   }

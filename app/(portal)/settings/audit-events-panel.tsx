@@ -341,7 +341,7 @@ export default function AuditEventsPanel() {
               rows.map((row) => (
                 <tr key={row.id} className="border-t border-slate-100 align-top">
                   <td className="px-3 py-2 whitespace-nowrap">{new Date(row.created_at).toLocaleString("en-GB")}</td>
-                  <td className="px-3 py-2">{row.actor_id ? actorMap[row.actor_id] || row.actor_id : "System"}</td>
+                  <td className="px-3 py-2">{row.actor_id ? actorMap[row.actor_id] || row.actor_id : "Amazon sync"}</td>
                   <td className="px-3 py-2">
                     <span className="inline-flex items-center rounded-full border border-[var(--md-outline)] bg-[var(--md-primary)]/10 px-2 py-0.5 text-xs font-medium text-slate-700">
                       {describeAccount(row)}
@@ -362,7 +362,11 @@ export default function AuditEventsPanel() {
                     <span className="ml-2 text-xs text-slate-500">{row.table_name}</span>
                   </td>
                   <td className="px-3 py-2">{describeEntity(row)}</td>
-                  <td className="px-3 py-2 text-xs text-slate-700">{summarizeChange(row)}</td>
+                  <td className="px-3 py-2 text-xs text-slate-700">
+                    {!row.actor_id && summarizeChange(row) === "Updated (no visible field change)"
+                      ? "Refreshed from Amazon. The totals did not change."
+                      : summarizeChange(row)}
+                  </td>
                 </tr>
               ))
             )}

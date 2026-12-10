@@ -2,7 +2,12 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
+import { fetchAllRows } from "@/lib/supabase/fetch-all";
+import { loadTemuGoodsToSkuIds } from "@/lib/reports/temu-goods-map";
+import { refreshInventorySalesAndDailySales } from "@/lib/inventory/refresh-sales";
 import { addDays, formatUkDate } from "@/lib/utils/date";
+import PeriodPresetBar from "@/components/ui/period-preset-bar";
+import { resolvePeriod, type PeriodPreset } from "@/lib/utils/period-presets";
 import { pushClientNotification } from "@/lib/notifications/client";
 import PerSkuTable, { type PerSkuRow } from "@/components/reports/per-sku-table";
 import { computeAmazonPnl, deriveTotals, applyAdReportOverride } from "@/lib/reports/amazon-pnl";
@@ -14,7 +19,7 @@ import {
   type TemuAdOverride,
 } from "@/lib/reports/temu-pnl";
 import { buildBridgedCogsLookup } from "@/lib/reports/cogs-lookup";
-import { adReportFromRows, loadAdReport } from "@/lib/reports/ad-report";
+import { adReportFromRows, applyBlankAdSkuMappings, loadAdReport } from "@/lib/reports/ad-report";
 import {
   loadTemuAdReport,
   temuAdReportFromRows,
@@ -32,6 +37,10 @@ import {
 import { deriveReportWarnings } from "@/lib/reports/guardrails";
 import { reportOriginLabel } from "@/lib/reports/report-source";
 import type { AdReport } from "@/lib/reports/types";
+import BlankAdSkuModal, {
+  draftsFromBlankRows,
+  type BlankAdSkuDraft,
+} from "@/components/reports/blank-ad-sku-modal";
 
 type SavedReport = {
   id: string;
@@ -78,6 +87,8 @@ type SavedSkuRow = {
   postage_credits: number;
   promo_rebates: number;
   cogs: number;
+  shipping_cost?: number;
+  handling_cost?: number;
   selling_fees_exvat: number;
   fba_fees_exvat: number;
   other_tx_fees_exvat: number;
@@ -165,35 +176,12 @@ function isReportMethodologyCurrent(report: SavedReport) {
   return true;
 }
 
-/**
- * Load Goods ID → list of Temu SKU IDs from `sku_mappings` (joined to
- * `sku_catalog.temu_goods_id`). Used by the Temu ads-report allocator
- * during recompute so the bucketing reflects the *current* mapping state
- * rather than whatever was in place when the report was originally saved.
- */
+/** Goods ID → Temu SKU IDs, including SKUs ticked onto an Amazon listing row. */
 async function loadGoodsToSkuIdsMap(
   supabase: ReturnType<typeof createClient>,
   accountId: string
 ): Promise<Map<string, string[]>> {
-  const out = new Map<string, string[]>();
-  const { data, error } = await supabase
-    .from("sku_mappings")
-    .select("temu_sku_id, sku_catalog:sku_catalog_id(temu_goods_id)")
-    .eq("account_id", accountId);
-  if (error) return out;
-  (data || []).forEach((row) => {
-    const rec = row as unknown as {
-      temu_sku_id: string | null;
-      sku_catalog?: { temu_goods_id?: string | null } | null;
-    };
-    const skuId = String(rec.temu_sku_id || "").trim().toLowerCase();
-    const goodsId = String(rec.sku_catalog?.temu_goods_id || "").trim();
-    if (!skuId || !goodsId) return;
-    const list = out.get(goodsId) || [];
-    if (!list.includes(skuId)) list.push(skuId);
-    out.set(goodsId, list);
-  });
-  return out;
+  return loadTemuGoodsToSkuIds(supabase, accountId);
 }
 
 function getPrimarySales(report: SavedReport) {
@@ -388,12 +376,16 @@ async function loadExpenseOccurrencesForReport(
   supabase: ReturnType<typeof createClient>,
   report: Pick<SavedReport, "account_id" | "platform" | "period_start" | "period_end">
 ): Promise<ExpenseOccurrence[]> {
-  const { data } = await supabase
-    .from("expense_ledger")
-    .select("id, account_id, description, expense_date, amount, includes_vat, marketplace, expense_type, recurring_end_date")
-    .eq("account_id", report.account_id)
-    .lte("expense_date", report.period_end)
-    .or(`recurring_end_date.is.null,recurring_end_date.gte.${report.period_start}`);
+  const { data } = await fetchAllRows<ExpenseLedgerRow>((from, to) =>
+    supabase
+      .from("expense_ledger")
+      .select("id, account_id, description, expense_date, amount, includes_vat, marketplace, expense_type, recurring_end_date")
+      .eq("account_id", report.account_id)
+      .lte("expense_date", report.period_end)
+      .or(`recurring_end_date.is.null,recurring_end_date.gte.${report.period_start}`)
+      .order("expense_date", { ascending: true })
+      .range(from, to)
+  );
   return computeExpenseOccurrencesForPeriod({
     rows: (data || []) as ExpenseLedgerRow[],
     platform: report.platform,
@@ -416,8 +408,9 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
-  const [filterStart, setFilterStart] = useState("");
-  const [filterEnd, setFilterEnd] = useState("");
+  const [filterStart, setFilterStart] = useState(() => resolvePeriod({ preset: "mtd" }).from);
+  const [filterEnd, setFilterEnd] = useState(() => resolvePeriod({ preset: "mtd" }).to);
+  const [filterPreset, setFilterPreset] = useState<PeriodPreset>("mtd");
   const [exportNotes, setExportNotes] = useState("");
   const [pageOffset, setPageOffset] = useState(0);
   const [totalCount, setTotalCount] = useState(0);
@@ -431,6 +424,18 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
   const adFileInputRef = useRef<HTMLInputElement | null>(null);
   const autoMigrationRunningRef = useRef(false);
   const autoMigrationAttemptedRef = useRef<Set<string>>(new Set());
+  const [blankAdModalOpen, setBlankAdModalOpen] = useState(false);
+  const [blankAdDrafts, setBlankAdDrafts] = useState<BlankAdSkuDraft[]>([]);
+  const [blankAdPending, setBlankAdPending] = useState<AdReport | null>(null);
+  const [blankAdError, setBlankAdError] = useState<string | null>(null);
+  const [applyingBlankAds, setApplyingBlankAds] = useState(false);
+
+  const blankAdSkuSuggestions = useMemo(() => {
+    if (!blankAdPending) return [] as string[];
+    return Object.keys(blankAdPending.spendBySku)
+      .map((sku) => sku.toUpperCase())
+      .sort((a, b) => a.localeCompare(b));
+  }, [blankAdPending]);
 
   const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
   const currentPage = Math.floor(pageOffset / PAGE_SIZE) + 1;
@@ -468,6 +473,8 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
       return {
         productSales: 0,
         totalCogs: 0,
+        totalShipping: 0,
+        totalHandling: 0,
         totalFees: 0,
         outputVat: 0,
         inputVat: 0,
@@ -491,10 +498,19 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
                   .externalExpensesNet
               )
             : 0);
+    const pnl = (selected.breakdown as { pnl?: { shippingCost?: unknown; handlingCost?: unknown } } | null)?.pnl;
+    const shippingFromPnl =
+      typeof pnl?.shippingCost === "number" ? Math.abs(Number(pnl.shippingCost)) : null;
+    const handlingFromPnl =
+      typeof pnl?.handlingCost === "number" ? Math.abs(Number(pnl.handlingCost)) : null;
+    const shippingFromSku = Math.abs(skuRows.reduce((acc, r) => acc + Number(r.shipping_cost || 0), 0));
+    const handlingFromSku = Math.abs(skuRows.reduce((acc, r) => acc + Number(r.handling_cost || 0), 0));
     return {
       marketplaceOperatingProfit,
       productSales: getPrimarySales(selected),
       totalCogs: Math.abs(Number(selected.total_cogs || 0)),
+      totalShipping: shippingFromPnl ?? shippingFromSku,
+      totalHandling: handlingFromPnl ?? handlingFromSku,
       totalFees: Math.abs(Number(selected.total_fees || 0)),
       outputVat: isZeroVatAccount ? 0 : Number(selected.output_vat || 0),
       inputVat: isZeroVatAccount ? 0 : Number(selected.input_vat || 0),
@@ -542,15 +558,24 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
         "id, account_id, platform, period_start, period_end, gross_sales, total_cogs, total_fees, output_vat, input_vat, net_profit, cogs_vat_reclaim_pct, source, breakdown"
       )
       .eq("account_id", accountId)
+      .or("source.is.null,source.neq.sp_api")
       .order("period_start", { ascending: false })
       .order("source", { ascending: false })
       .range(offset, offset + PAGE_SIZE - 1);
-    let countQuery = supabase.from("reports").select("id", { count: "exact", head: true }).eq("account_id", accountId);
+    let countQuery = supabase
+      .from("reports")
+      .select("id", { count: "exact", head: true })
+      .eq("account_id", accountId)
+      .or("source.is.null,source.neq.sp_api");
 
-    if (filterStart) query = query.gte("period_start", filterStart);
-    if (filterStart) countQuery = countQuery.gte("period_start", filterStart);
-    if (filterEnd) query = query.lte("period_end", filterEnd);
-    if (filterEnd) countQuery = countQuery.lte("period_end", filterEnd);
+    if (filterStart) {
+      query = query.gte("period_end", filterStart);
+      countQuery = countQuery.gte("period_end", filterStart);
+    }
+    if (filterEnd) {
+      query = query.lte("period_start", filterEnd);
+      countQuery = countQuery.lte("period_start", filterEnd);
+    }
 
     const [{ data, error: fetchError }, { count }] = await Promise.all([query, countQuery]);
 
@@ -564,12 +589,16 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
     if (nextReports.length > 0) {
       const minStart = nextReports.reduce((a, r) => (r.period_start < a ? r.period_start : a), nextReports[0].period_start);
       const maxEnd = nextReports.reduce((a, r) => (r.period_end > a ? r.period_end : a), nextReports[0].period_end);
-      const { data: ledgerRows } = await supabase
-        .from("expense_ledger")
-        .select("id, account_id, description, expense_date, amount, includes_vat, marketplace, expense_type, recurring_end_date")
-        .eq("account_id", accountId)
-        .lte("expense_date", maxEnd)
-        .or(`recurring_end_date.is.null,recurring_end_date.gte.${minStart}`);
+      const { data: ledgerRows } = await fetchAllRows<ExpenseLedgerRow>((from, to) =>
+        supabase
+          .from("expense_ledger")
+          .select("id, account_id, description, expense_date, amount, includes_vat, marketplace, expense_type, recurring_end_date")
+          .eq("account_id", accountId)
+          .lte("expense_date", maxEnd)
+          .or(`recurring_end_date.is.null,recurring_end_date.gte.${minStart}`)
+          .order("expense_date", { ascending: true })
+          .range(from, to)
+      );
       const allLedger = (ledgerRows || []) as ExpenseLedgerRow[];
       const computed: Record<string, number> = {};
       for (const report of nextReports) {
@@ -620,11 +649,14 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
   const loadPerSkuAndAds = async (reportId: string) => {
     const supabase = createClient();
     const [{ data: skuData }, { data: metaData }] = await Promise.all([
-      supabase
-        .from("report_sku_breakdowns")
-        .select("*")
-        .eq("report_id", reportId)
-        .order("net_profit", { ascending: false }),
+      fetchAllRows<SavedSkuRow>((from, to) =>
+        supabase
+          .from("report_sku_breakdowns")
+          .select("*")
+          .eq("report_id", reportId)
+          .order("net_profit", { ascending: false })
+          .range(from, to)
+      ),
       supabase
         .from("report_ad_meta")
         .select("source_filename, total_spend_exvat, blank_sku_spend, matched_sku_count, unmatched_sku_count, uploaded_at")
@@ -699,10 +731,20 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
       let adReport: AdReport | null = options.adOverride ?? null;
       let temuAdReport: TemuAdReport | null = options.temuAdOverride ?? null;
       if (!adReport && !temuAdReport) {
-        const { data: adRows } = await supabase
-          .from("report_ad_spend")
-          .select("sku, spend_exvat, temu_goods_id, goods_name, source_kind")
-          .eq("report_id", target.id);
+        const { data: adRows } = await fetchAllRows<{
+          sku: string | null;
+          spend_exvat: number;
+          temu_goods_id: string | null;
+          goods_name: string | null;
+          source_kind: string | null;
+        }>((from, to) =>
+          supabase
+            .from("report_ad_spend")
+            .select("sku, spend_exvat, temu_goods_id, goods_name, source_kind")
+            .eq("report_id", target.id)
+            .order("sku", { ascending: true })
+            .range(from, to)
+        );
         const { data: meta } = await supabase
           .from("report_ad_meta")
           .select("source_filename, total_spend_exvat, blank_sku_spend")
@@ -789,7 +831,7 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
       const expensesNow = computeExpenseTotals(expensesForRecompute || [], vatRate);
 
       if (target.platform === "amazon") {
-        const pnl = computeAmazonPnl(aoa);
+        const pnl = computeAmazonPnl(aoa, { vatRatePct: vatRate });
         if (pnl.rowsProcessed === 0) {
           throw new Error(
             `Recompute could not locate a recognisable Amazon header row in the saved transactions (${allRows.length} rows scanned). Re-upload the original transaction sheet via "New Report" to refresh the saved data.`
@@ -838,7 +880,9 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
         const inputVatPurchases = totals.inputVatCogs + expensesNow.vat;
         const inputVat = inputVatFees + inputVatPurchases;
         const purchaseCost = -totals.cogs;
-        const netProfit = settlementNet - purchaseCost - expensesNow.net;
+        const shippingCost = -totals.shipping;
+        const handlingCost = -totals.handling;
+        const netProfit = settlementNet - purchaseCost - shippingCost - handlingCost - expensesNow.net;
         const settlementValue = settlementNet + outputVat - inputVatFees;
         const totalFeesAbs =
           Math.abs(totals.sellingFeesExvat) +
@@ -901,6 +945,7 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
             adSkusUnmatched: perSkuDiag.adSkusUnmatched,
           },
         });
+        if (pnl.salesVatNote) recomputedWarnings.push(pnl.salesVatNote);
 
         newBreakdown = {
           ...((target.breakdown as Record<string, unknown>) || {}),
@@ -923,6 +968,8 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
           pnl: {
             settlementNet: Number(settlementNet.toFixed(2)),
             purchaseCost: Number(purchaseCost.toFixed(2)),
+            shippingCost: Number(shippingCost.toFixed(2)),
+            handlingCost: Number(handlingCost.toFixed(2)),
             netProfit: Number(netProfit.toFixed(2)),
           },
           vat: {
@@ -984,6 +1031,8 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
         }
 
         const purchaseCost = -totals.cogs;
+        const shippingCost = -(totals.shipping || 0);
+        const handlingCost = -(totals.handling || 0);
         const settlementNet = totals.netSales + totals.totalTiktokFeesExvat;
         const outputVat = totals.outputVat;
         const inputVatFees = totals.totalInputVatTiktokFees;
@@ -1038,6 +1087,8 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
           pnl: {
             settlementNet: Number(settlementNet.toFixed(2)),
             purchaseCost: Number(purchaseCost.toFixed(2)),
+            shippingCost: Number(shippingCost.toFixed(2)),
+            handlingCost: Number(handlingCost.toFixed(2)),
             netProfit: Number(netProfit.toFixed(2)),
           },
           vat: {
@@ -1129,16 +1180,18 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
         }
 
         const purchaseCost = -totals.cogs;
+        const shippingCost = -(totals.shipping || 0);
+        const handlingCost = -(totals.handling || 0);
         const settlementNet = totals.netSales + totals.totalTemuFeesExvat;
         const coreOperatingProfit = Number(
-          (totals.netSales + totals.cogs + totals.serviceFeesExvat + totals.advertisingExvat).toFixed(2)
+          (totals.netSales + totals.cogs + (totals.handling || 0) + totals.serviceFeesExvat + totals.advertisingExvat).toFixed(2)
         );
         const adjustmentsNet = Number((totals.operatingProfit - coreOperatingProfit).toFixed(2));
         const outputVat = totals.outputVat;
         const inputVatFees = totals.totalInputVatTemuFees;
         const inputVatPurchases = totals.inputVatCogs + expensesNow.vat;
         const inputVat = inputVatFees + inputVatPurchases;
-        const netProfit = settlementNet - purchaseCost - expensesNow.net;
+        const netProfit = settlementNet - purchaseCost - shippingCost - handlingCost - expensesNow.net;
         const marketplaceNetProfit = Number(totals.operatingProfit.toFixed(2));
         const settlementValue = totals.settlementValue;
         const totalFeesAbs =
@@ -1255,6 +1308,8 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
           pnl: {
             settlementNet: Number(settlementNet.toFixed(2)),
             purchaseCost: Number(purchaseCost.toFixed(2)),
+            shippingCost: Number(shippingCost.toFixed(2)),
+            handlingCost: Number(handlingCost.toFixed(2)),
             netProfit: Number(netProfit.toFixed(2)),
             coreOperatingProfit,
             adjustmentsNet,
@@ -1307,6 +1362,8 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
         promo_rebates: line.promoRebates,
         net_sales: line.netSales,
         cogs: line.cogs,
+        shipping_cost: line.shippingCost,
+        handling_cost: line.handlingCost,
         selling_fees_exvat: line.sellingFeesExvat,
         fba_fees_exvat: line.fbaFeesExvat,
         other_tx_fees_exvat: line.otherTxFeesExvat,
@@ -1539,6 +1596,30 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
     adFileInputRef.current?.click();
   };
 
+  const finishAmazonAdsUpload = async (parsed: AdReport) => {
+    setBlankAdModalOpen(false);
+    setBlankAdPending(null);
+    setBlankAdDrafts([]);
+    setBlankAdError(null);
+    setAdUpdating(true);
+    setError(null);
+    try {
+      const blankNote =
+        parsed.blankSkuSpend > 0
+          ? ` (${currency}${parsed.blankSkuSpend.toFixed(2)} still unassigned)`
+          : "";
+      await recomputeReport({
+        adOverride: parsed,
+        statusMessage: `Ads report uploaded — ${parsed.skuCount} SKUs, ${currency}${parsed.totalSpend.toFixed(2)} total${blankNote}. Report recomputed.`,
+      });
+    } catch (err) {
+      const text = err instanceof Error ? err.message : "Failed to upload ads report.";
+      setError(text);
+    } finally {
+      setAdUpdating(false);
+    }
+  };
+
   const onAdsFilePicked = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = "";
@@ -1553,19 +1634,59 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
           temuAdOverride: parsed,
           statusMessage: `Temu ads report uploaded — ${parsed.goodsCount} Goods, ${currency}${parsed.totalSpend.toFixed(2)} total. Report recomputed.`,
         });
+        setAdUpdating(false);
       } else {
         const parsed = await loadAdReport(file);
-        await recomputeReport({
-          adOverride: parsed,
-          statusMessage: `Ads report uploaded — ${parsed.skuCount} SKUs, ${currency}${parsed.totalSpend.toFixed(2)} total. Report recomputed.`,
-        });
+        if (parsed.blankSkuRows.length > 0) {
+          setBlankAdPending(parsed);
+          setBlankAdDrafts(draftsFromBlankRows(parsed.blankSkuRows));
+          setBlankAdError(null);
+          setBlankAdModalOpen(true);
+          setAdUpdating(false);
+          return;
+        }
+        await finishAmazonAdsUpload(parsed);
       }
     } catch (err) {
       const text = err instanceof Error ? err.message : "Failed to upload ads report.";
       setError(text);
-    } finally {
       setAdUpdating(false);
     }
+  };
+
+  const setBlankAdDraft = (index: number, patch: Partial<BlankAdSkuDraft>) => {
+    setBlankAdDrafts((prev) => prev.map((draft, i) => (i === index ? { ...draft, ...patch } : draft)));
+  };
+
+  const applyBlankAdMappings = () => {
+    if (!blankAdPending) {
+      setBlankAdModalOpen(false);
+      return;
+    }
+    const mapped = blankAdDrafts.filter((d) => d.sku.trim());
+    if (mapped.length === 0) {
+      setBlankAdError("Enter at least one SKU, or choose Keep unassigned.");
+      return;
+    }
+    setApplyingBlankAds(true);
+    setBlankAdError(null);
+    try {
+      const next = applyBlankAdSkuMappings(
+        blankAdPending,
+        mapped.map((d) => ({ productName: d.productName, sku: d.sku }))
+      );
+      void finishAmazonAdsUpload(next);
+    } finally {
+      setApplyingBlankAds(false);
+    }
+  };
+
+  const keepBlankAdsUnassigned = () => {
+    if (!blankAdPending) {
+      setBlankAdModalOpen(false);
+      return;
+    }
+    void finishAmazonAdsUpload(blankAdPending);
   };
 
   useEffect(() => {
@@ -1573,7 +1694,7 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
     autoMigrationAttemptedRef.current = new Set();
     void loadReports(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accountId]);
+  }, [accountId, filterStart, filterEnd]);
 
   useEffect(() => {
     if (loading) return;
@@ -1695,7 +1816,7 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
       // Keep the inventory sales-facts cache in sync so removed transactions
       // disappear from Overview & Velocity immediately.
       try {
-        await supabase.rpc("refresh_inventory_sales_facts", { p_account_id: accountIdForRefresh });
+        await refreshInventorySalesAndDailySales(supabase, accountIdForRefresh);
       } catch {
         /* non-fatal */
       }
@@ -1929,12 +2050,34 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
       ) : null}
 
       <div className="flex flex-wrap items-end gap-2">
+        <div className="w-full">
+          <PeriodPresetBar
+            value={filterPreset}
+            from={filterStart}
+            to={filterEnd}
+            onPreset={(next) => {
+              setFilterPreset(next);
+              if (next === "custom") return;
+              const resolved = resolvePeriod({ preset: next });
+              setFilterStart(resolved.from);
+              setFilterEnd(resolved.to);
+            }}
+            onCustomChange={(from, to) => {
+              setFilterPreset("custom");
+              setFilterStart(from);
+              setFilterEnd(to);
+            }}
+          />
+        </div>
         <div>
           <label className="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">History Start</label>
           <input
             type="date"
             value={filterStart}
-            onChange={(e) => setFilterStart(e.target.value)}
+            onChange={(e) => {
+              setFilterPreset("custom");
+              setFilterStart(e.target.value);
+            }}
             className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
           />
         </div>
@@ -1943,7 +2086,10 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
           <input
             type="date"
             value={filterEnd}
-            onChange={(e) => setFilterEnd(e.target.value)}
+            onChange={(e) => {
+              setFilterPreset("custom");
+              setFilterEnd(e.target.value);
+            }}
             className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
           />
         </div>
@@ -2146,6 +2292,14 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
                 <div className="rounded-2xl bg-slate-50 p-4">
                   <p className="text-xs text-slate-500">Total COGS</p>
                   <p className="text-xl font-semibold">{currency}{liveValues.totalCogs.toFixed(2)}</p>
+                </div>
+                <div className="rounded-2xl bg-slate-50 p-4">
+                  <p className="text-xs text-slate-500">Total Shipping FBM (ex VAT)</p>
+                  <p className="text-xl font-semibold">{currency}{liveValues.totalShipping.toFixed(2)}</p>
+                </div>
+                <div className="rounded-2xl bg-slate-50 p-4">
+                  <p className="text-xs text-slate-500">Total Handling (non-VAT)</p>
+                  <p className="text-xl font-semibold">{currency}{liveValues.totalHandling.toFixed(2)}</p>
                 </div>
                 <div className="rounded-2xl bg-slate-50 p-4">
                   <p className="text-xs text-slate-500">Total Fees</p>
@@ -2362,7 +2516,7 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
                       Uploaded {formatUkDate(adMeta.uploaded_at?.slice(0, 10) || "")}.
                       {selected.platform === "temu"
                         ? ` Spend without a Goods ID redistributed across all selling SKUs by net sales: ${currency}${Number(adMeta.blank_sku_spend || 0).toFixed(2)}.`
-                        : ` Blank-SKU spend redistributed to matched SKUs by report share: ${currency}${Number(adMeta.blank_sku_spend || 0).toFixed(2)}.`}
+                        : ` Blank-SKU spend kept on its own “(ads without sku)” line: ${currency}${Number(adMeta.blank_sku_spend || 0).toFixed(2)}.`}
                     </div>
                   </div>
                 ) : (
@@ -2429,6 +2583,19 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
           ) : null}
         </div>
       )}
+
+      {blankAdModalOpen ? (
+        <BlankAdSkuModal
+          currency={currency}
+          drafts={blankAdDrafts}
+          skuSuggestions={blankAdSkuSuggestions}
+          applying={applyingBlankAds || adUpdating}
+          error={blankAdError}
+          onDraftChange={setBlankAdDraft}
+          onClose={keepBlankAdsUnassigned}
+          onApply={applyBlankAdMappings}
+        />
+      ) : null}
     </div>
   );
 }

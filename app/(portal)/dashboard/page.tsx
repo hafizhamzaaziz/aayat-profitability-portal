@@ -2,16 +2,15 @@ import type { Metadata } from "next";
 import { requireAuth } from "@/lib/auth/guards";
 import type { UserRole } from "@/lib/types/auth";
 import { getAccountByIdForRole } from "@/lib/data/accounts";
+import { preferCanonicalReports } from "@/lib/reports/prefer-canonical-reports";
+import { PERIOD_PRESET_LABELS, parsePeriodPreset, resolvePeriod } from "@/lib/utils/period-presets";
+import { formatUkDate, todayIsoUtc } from "@/lib/utils/date";
 import DashboardFilters from "./dashboard-filters";
-import DashboardCharts from "./dashboard-charts";
-import DashboardKpis from "./dashboard-kpis";
-import DashboardTopSkus from "./dashboard-top-skus";
-import { formatUkDate } from "@/lib/utils/date";
-import { createNotification } from "@/lib/notifications/server";
-import { officialReportsForTotals, reportOriginLabel } from "@/lib/reports/report-source";
+import DashboardHub from "./dashboard-hub";
 
 type Search = {
   accountId?: string;
+  period?: string;
   periodStart?: string;
   periodEnd?: string;
   platform?: string;
@@ -42,12 +41,6 @@ function salesFromReport(row: ReportRow): number {
   return Number(fromBreakdown ?? row.gross_sales ?? 0);
 }
 
-function shiftMonths(iso: string, months: number): string {
-  const date = new Date(`${iso}T00:00:00Z`);
-  const next = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + months, date.getUTCDate()));
-  return next.toISOString().slice(0, 10);
-}
-
 export default async function DashboardPage({ searchParams }: { searchParams: Search }) {
   const { supabase, user } = await requireAuth();
 
@@ -56,12 +49,25 @@ export default async function DashboardPage({ searchParams }: { searchParams: Se
 
   const accountId = searchParams.accountId;
   const account = accountId ? await getAccountByIdForRole(supabase, accountId, role, user.id) : null;
+  const period = resolvePeriod({
+    preset: searchParams.period || "mtd",
+    from: searchParams.periodStart,
+    to: searchParams.periodEnd,
+  });
+  const platform = searchParams.platform && searchParams.platform !== "all" ? searchParams.platform : "all";
+  const preset = parsePeriodPreset(searchParams.period || "mtd");
+  const currency = account?.currency || "£";
+  const today = todayIsoUtc();
+  const monthStart = `${today.slice(0, 7)}-01`;
 
   let reports: ReportRow[] = [];
-  let priorReports: ReportRow[] = [];
-  let topSkus: Array<{ sku: string; description: string | null; units: number; net_sales: number; net_profit: number }> = [];
-
-  let missingForSelectedPeriod = false;
+  let performance = {
+    rowsThisMonth: 0,
+    latestDate: null as string | null,
+    latestTotalSales: null as number | null,
+  };
+  let inventory = { openPos: 0, openShipments: 0, fbaUnits: 0 };
+  const tasks = { open: 0, inProgress: 0, overdue: 0, done: 0 };
 
   if (account) {
     let query = supabase
@@ -70,183 +76,169 @@ export default async function DashboardPage({ searchParams }: { searchParams: Se
         "id, platform, period_start, period_end, source, gross_sales, breakdown, total_cogs, total_fees, output_vat, input_vat, net_profit"
       )
       .eq("account_id", account.id)
+      .or("source.is.null,source.neq.sp_api")
+      .lte("period_start", period.to)
+      .gte("period_end", period.from)
       .order("period_start", { ascending: false });
-
-    if (searchParams.periodStart) query = query.eq("period_start", searchParams.periodStart);
-    if (searchParams.periodEnd) query = query.eq("period_end", searchParams.periodEnd);
-    if (searchParams.platform && searchParams.platform !== "all") query = query.eq("platform", searchParams.platform);
-
+    if (platform !== "all") query = query.eq("platform", platform);
     const { data } = await query;
-    reports = (data || []) as ReportRow[];
+    reports = preferCanonicalReports((data || []) as ReportRow[]);
 
-    const selectedPeriod = Boolean(searchParams.periodStart && searchParams.periodEnd);
-    missingForSelectedPeriod = selectedPeriod && reports.length === 0;
-
-    if (missingForSelectedPeriod && searchParams.periodStart && searchParams.periodEnd) {
-      try {
-        const eventKey = `missing-report:${user.id}:${account.id}:${searchParams.periodStart}:${searchParams.periodEnd}:${searchParams.platform || "all"}`;
-        const title = "Report missing for selected period";
-        const body = `No ${searchParams.platform && searchParams.platform !== "all" ? searchParams.platform : "platform"} report found from ${formatUkDate(
-          searchParams.periodStart
-        )} to ${formatUkDate(searchParams.periodEnd)} for ${account.name}.`;
-        await createNotification(supabase, {
-          userId: user.id,
-          title,
-          body,
-          level: "warning",
-          eventKey,
-          link: `/reports?accountId=${account.id}`,
-        });
-      } catch {
-        // non-blocking notification path
-      }
-    }
-
-    // Build prior-period reports for "vs previous month" deltas.
-    // We look up the same-platform report whose period_start is exactly 1 month before each visible report.
-    if (reports.length > 0) {
-      const wantedKeys = new Set<string>();
-      for (const r of reports) {
-        wantedKeys.add(`${r.platform}|${shiftMonths(r.period_start, -1)}`);
-      }
-      const priorStarts = Array.from(new Set(reports.map((r) => shiftMonths(r.period_start, -1))));
-      const { data: priorData } = await supabase
-        .from("reports")
-        .select(
-          "id, platform, period_start, period_end, source, gross_sales, breakdown, total_cogs, total_fees, output_vat, input_vat, net_profit"
-        )
+    const [
+      { count: perfCount },
+      { data: latestPerf },
+      { count: openPoCount },
+      { count: openShipCount },
+      { data: fbaRows },
+      { data: taskRows },
+    ] = await Promise.all([
+      supabase
+        .from("performance_metrics")
+        .select("id", { count: "exact", head: true })
         .eq("account_id", account.id)
-        .in("period_start", priorStarts);
-      priorReports = ((priorData || []) as ReportRow[]).filter((r) =>
-        wantedKeys.has(`${r.platform}|${r.period_start}`)
-      );
+        .gte("recorded_date", monthStart)
+        .lte("recorded_date", today),
+      supabase
+        .from("performance_metrics")
+        .select("recorded_date, total_sales")
+        .eq("account_id", account.id)
+        .order("recorded_date", { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+      supabase
+        .from("purchase_orders")
+        .select("id", { count: "exact", head: true })
+        .eq("account_id", account.id)
+        .not("status", "in", "(closed,cancelled,received)"),
+      supabase
+        .from("fba_shipments")
+        .select("id", { count: "exact", head: true })
+        .eq("account_id", account.id)
+        .not("status", "in", "(closed,cancelled)"),
+      supabase.from("amazon_fba_inventory").select("fulfillable").eq("account_id", account.id),
+      supabase
+        .from("tasks")
+        .select("id, status, deadline")
+        .eq("account_id", account.id),
+    ]);
 
-      // Top SKUs follow the same Amazon rule as the KPI totals: when a month
-      // has both an API report and a manual report, only the API report counts.
-      const ids = officialReportsForTotals(reports).map((r) => r.id);
-      const { data: skuRows } = await supabase
-        .from("report_sku_breakdowns")
-        .select("sku, description, units, net_sales, net_profit")
-        .in("report_id", ids);
-      const agg = new Map<string, { sku: string; description: string | null; units: number; net_sales: number; net_profit: number }>();
-      ((skuRows || []) as Array<{ sku: string; description: string | null; units: number; net_sales: number; net_profit: number }>).forEach((row) => {
-        const key = String(row.sku || "").trim();
-        if (!key) return;
-        const cur = agg.get(key) || { sku: key, description: row.description ?? null, units: 0, net_sales: 0, net_profit: 0 };
-        cur.units += Number(row.units || 0);
-        cur.net_sales += Number(row.net_sales || 0);
-        cur.net_profit += Number(row.net_profit || 0);
-        if (!cur.description && row.description) cur.description = row.description;
-        agg.set(key, cur);
-      });
-      topSkus = Array.from(agg.values()).sort((a, b) => b.net_profit - a.net_profit);
+    performance = {
+      rowsThisMonth: Number(perfCount || 0),
+      latestDate: latestPerf?.recorded_date ? formatUkDate(String(latestPerf.recorded_date).slice(0, 10)) : null,
+      latestTotalSales:
+        latestPerf?.total_sales != null && Number.isFinite(Number(latestPerf.total_sales))
+          ? Number(latestPerf.total_sales)
+          : null,
+    };
+
+    inventory = {
+      openPos: Number(openPoCount || 0),
+      openShipments: Number(openShipCount || 0),
+      fbaUnits: (fbaRows || []).reduce((acc, row) => acc + Number(row.fulfillable || 0), 0),
+    };
+
+    const todayUk = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/London" }).format(new Date());
+    for (const task of taskRows || []) {
+      const status = String(task.status || "");
+      if (status === "done") tasks.done += 1;
+      else if (status === "in_progress") tasks.inProgress += 1;
+      else tasks.open += 1;
+      if (status !== "done" && String(task.deadline || "") < todayUk) tasks.overdue += 1;
     }
   }
 
-  const countedReports = officialReportsForTotals(reports);
-  const countedPrior = officialReportsForTotals(priorReports);
-  const totals = countedReports.reduce(
+  const totals = reports.reduce(
     (acc, row) => {
-      acc.netProfit += Number(row.net_profit || 0);
-      acc.vatPosition += Number((row.output_vat || 0) - (row.input_vat || 0));
       acc.totalSales += salesFromReport(row);
+      acc.netProfit += Number(row.net_profit || 0);
       acc.totalCogs += Number(row.total_cogs || 0);
       acc.totalFees += Number(row.total_fees || 0);
       return acc;
     },
-    { netProfit: 0, vatPosition: 0, totalSales: 0, totalCogs: 0, totalFees: 0 }
+    { totalSales: 0, netProfit: 0, totalCogs: 0, totalFees: 0 }
   );
 
-  const priorTotals = countedPrior.reduce(
-    (acc, row) => {
-      acc.netProfit += Number(row.net_profit || 0);
-      acc.vatPosition += Number((row.output_vat || 0) - (row.input_vat || 0));
-      acc.totalSales += salesFromReport(row);
-      return acc;
-    },
-    { netProfit: 0, vatPosition: 0, totalSales: 0 }
-  );
+  const periodLabel =
+    preset === "custom"
+      ? `${formatUkDate(period.from)} – ${formatUkDate(period.to)}`
+      : `${PERIOD_PRESET_LABELS[preset]} · ${formatUkDate(period.from)} – ${formatUkDate(period.to)}`;
 
   return (
-    <div className="space-y-4">
-      <div className="rounded-2xl bg-white p-4 text-sm text-slate-700">
-        <span>
-          Signed in as: <span className="font-semibold">{user.email}</span>
-        </span>
-        <span className="mx-2 text-slate-400">|</span>
-        <span>
-          Selected account: <span className="font-semibold">{account?.name ?? "None selected"}</span>
-        </span>
+    <div className="space-y-5">
+      <div className="rounded-2xl border border-[var(--md-outline)] bg-gradient-to-br from-[var(--md-secondary-container)] via-white to-[var(--md-primary-container)] p-5">
+        <p className="text-xs font-semibold uppercase tracking-[0.14em] text-[var(--md-tertiary)]">Overview</p>
+        <h1 className="mt-1 font-[family-name:var(--font-display)] text-2xl font-semibold text-[var(--md-secondary)]">
+          {account?.name ?? "Select an account"}
+        </h1>
+        <p className="mt-1 text-sm text-slate-600">
+          Signed in as {user.email}. Summary of reports, performance, inventory, and tasks.
+        </p>
       </div>
 
-      <DashboardFilters />
+      {!account ? (
+        <p className="rounded-2xl border border-slate-200 bg-white p-4 text-sm text-slate-600">
+          Choose an account from the top bar to load the dashboard.
+        </p>
+      ) : (
+        <>
+          <DashboardFilters />
 
-      {account && missingForSelectedPeriod ? (
-        <div className="rounded-2xl border border-yellow-200 bg-yellow-50 p-4 text-sm text-yellow-800">
-          Report missing for this period. Upload and generate a report from the Reports tab.
-        </div>
-      ) : null}
+          <DashboardHub
+            accountId={account.id}
+            currency={currency}
+            periodLabel={periodLabel}
+            reports={{
+              count: reports.length,
+              totalSales: totals.totalSales,
+              netProfit: totals.netProfit,
+              totalCogs: totals.totalCogs,
+              totalFees: totals.totalFees,
+              marginPct: totals.totalSales > 0 ? (totals.netProfit / totals.totalSales) * 100 : null,
+            }}
+            performance={performance}
+            inventory={inventory}
+            tasks={tasks}
+          />
 
-      <DashboardKpis
-        currency={account?.currency || "£"}
-        current={totals}
-        prior={priorTotals}
-        hasPrior={countedPrior.length > 0}
-      />
-
-      <DashboardCharts
-        currency={account?.currency || "£"}
-        reports={countedReports.map((row) => ({
-          id: row.id,
-          platform: row.platform,
-          period_start: row.period_start,
-          period_end: row.period_end,
-          gross_sales: salesFromReport(row),
-          net_profit: Number(row.net_profit || 0),
-        }))}
-      />
-
-      <DashboardTopSkus
-        currency={account?.currency || "£"}
-        rows={topSkus.slice(0, 5)}
-      />
-
-      <div className="rounded-2xl border border-slate-200 bg-white p-4">
-        <h4 className="mb-3 text-sm font-semibold text-slate-800">Saved Reports</h4>
-        {countedReports.length < reports.length ? (
-          <p className="mb-3 text-xs text-slate-500">
-            Totals above use the API report when an Amazon month also has a manual report. Both stay in this list.
-          </p>
-        ) : null}
-        {reports.length === 0 ? (
-          <p className="text-sm text-slate-500">No saved reports for current filter.</p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="min-w-full text-sm">
-              <thead className="text-left text-xs uppercase tracking-wide text-slate-500">
-                <tr>
-                  <th className="py-2 pr-4">Platform</th>
-                  <th className="py-2 pr-4">Source</th>
-                  <th className="py-2 pr-4">Start</th>
-                  <th className="py-2 pr-4">End</th>
-                  <th className="py-2 pr-4">Net Profit</th>
-                </tr>
-              </thead>
-              <tbody>
-                {reports.map((report) => (
-                  <tr key={report.id} className="border-t border-slate-100">
-                    <td className="py-2 pr-4 capitalize">{report.platform}</td>
-                    <td className="py-2 pr-4">{reportOriginLabel(report.source)}</td>
-                    <td className="py-2 pr-4">{formatUkDate(report.period_start)}</td>
-                    <td className="py-2 pr-4">{formatUkDate(report.period_end)}</td>
-                    <td className="py-2 pr-4">{Number(report.net_profit).toFixed(2)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="rounded-2xl border border-slate-200 bg-white p-4">
+            <h4 className="mb-3 text-sm font-semibold text-slate-800">Reports in this period</h4>
+            {reports.length === 0 ? (
+              <p className="text-sm text-slate-500">No uploaded reports overlap the selected dates.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="min-w-full text-sm">
+                  <thead className="text-left text-xs uppercase tracking-wide text-slate-500">
+                    <tr>
+                      <th className="py-2 pr-4">Platform</th>
+                      <th className="py-2 pr-4">Start</th>
+                      <th className="py-2 pr-4">End</th>
+                      <th className="py-2 pr-4">Sales</th>
+                      <th className="py-2 pr-4">Net Profit</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {reports.map((report) => (
+                      <tr key={report.id} className="border-t border-slate-100">
+                        <td className="py-2 pr-4 capitalize">{report.platform}</td>
+                        <td className="py-2 pr-4">{formatUkDate(report.period_start)}</td>
+                        <td className="py-2 pr-4">{formatUkDate(report.period_end)}</td>
+                        <td className="py-2 pr-4 tabular-nums">
+                          {currency}
+                          {salesFromReport(report).toFixed(2)}
+                        </td>
+                        <td className="py-2 pr-4 tabular-nums">
+                          {currency}
+                          {Number(report.net_profit).toFixed(2)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
-        )}
-      </div>
+        </>
+      )}
     </div>
   );
 }

@@ -2,9 +2,10 @@
  * Stamp Amazon Order PurchaseDate onto Finance-mapped transaction rows.
  *
  * Finance `listFinancialEvents` only returns PostedDate (settlement). Inventory
- * velocity / Daily Sales need the customer order date. We look PurchaseDate up
- * via the Orders API and write it onto each Order row as `purchase date`
- * (YYYY-MM-DD). P&L continues to use PostedDate / transaction_date.
+ * velocity / Daily Sales and order-dated SP-API P&L need the customer order
+ * date. We look PurchaseDate up via the Orders API and write it onto each
+ * Order row as `purchase date` (YYYY-MM-DD). Refunds and non-order fees keep
+ * PostedDate.
  */
 
 import type { SpApiClient } from "../spapi";
@@ -42,16 +43,24 @@ export async function fetchPurchaseDatesByOrderId(input: {
   client: SpApiClient;
   marketplaceIds: string[];
   orderIds: string[];
-}): Promise<Map<string, string>> {
+  /** Cap Orders-API batches so Hobby ~60s functions do not time out. */
+  maxBatches?: number;
+}): Promise<{ dates: Map<string, string>; remainingOrderIds: number }> {
   const { client, marketplaceIds, orderIds } = input;
   const unique = Array.from(new Set(orderIds.map((id) => id.trim()).filter(Boolean)));
   const out = new Map<string, string>();
-  if (unique.length === 0) return out;
+  if (unique.length === 0) return { dates: out, remainingOrderIds: 0 };
 
   const marketplaces =
     marketplaceIds.length > 0 ? marketplaceIds : ["A1F83G8C2ARO7P"]; // UK fallback
+  const maxBatches = input.maxBatches && input.maxBatches > 0 ? input.maxBatches : Infinity;
+  let batches = 0;
 
   for (let i = 0; i < unique.length; i += ORDER_ID_BATCH) {
+    if (batches >= maxBatches) {
+      return { dates: out, remainingOrderIds: unique.length - i };
+    }
+    batches += 1;
     const batch = unique.slice(i, i + ORDER_ID_BATCH);
     let attempt = 0;
     for (;;) {
@@ -75,7 +84,7 @@ export async function fetchPurchaseDatesByOrderId(input: {
     if (i + ORDER_ID_BATCH < unique.length) await sleep(BATCH_PAUSE_MS);
   }
 
-  return out;
+  return { dates: out, remainingOrderIds: 0 };
 }
 
 /**
@@ -85,16 +94,28 @@ export async function stampPurchaseDatesOnRows(input: {
   client: SpApiClient;
   marketplaceIds: string[];
   rows: CsvRow[];
-}): Promise<{ orderRows: number; uniqueOrders: number; stamped: number; missing: number }> {
+  maxBatches?: number;
+}): Promise<{
+  orderRows: number;
+  uniqueOrders: number;
+  stamped: number;
+  missing: number;
+  remainingOrderIds: number;
+}> {
   const { client, marketplaceIds, rows } = input;
   const orderRows = rows.filter(isOrderRow);
   const orderIds = orderRows.map(orderIdFromRow).filter((id): id is string => Boolean(id));
   const uniqueOrders = new Set(orderIds).size;
   if (uniqueOrders === 0) {
-    return { orderRows: orderRows.length, uniqueOrders: 0, stamped: 0, missing: 0 };
+    return { orderRows: orderRows.length, uniqueOrders: 0, stamped: 0, missing: 0, remainingOrderIds: 0 };
   }
 
-  const dates = await fetchPurchaseDatesByOrderId({ client, marketplaceIds, orderIds });
+  const { dates, remainingOrderIds } = await fetchPurchaseDatesByOrderId({
+    client,
+    marketplaceIds,
+    orderIds,
+    maxBatches: input.maxBatches,
+  });
   let stamped = 0;
   let missing = 0;
   for (const row of orderRows) {
@@ -105,12 +126,13 @@ export async function stampPurchaseDatesOnRows(input: {
     }
     const purchase = dates.get(id);
     if (!purchase) {
-      missing += 1;
+      // Not missing forever if we simply ran out of batch budget.
+      if (!remainingOrderIds) missing += 1;
       continue;
     }
     row["purchase date"] = purchase;
     stamped += 1;
   }
 
-  return { orderRows: orderRows.length, uniqueOrders, stamped, missing };
+  return { orderRows: orderRows.length, uniqueOrders, stamped, missing, remainingOrderIds };
 }

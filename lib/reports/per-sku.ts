@@ -7,6 +7,10 @@
  * external expenses are applied only at account level — see PDF/UI roll-up row.
  */
 
+import {
+  amazonGeneratedReturnParentSku,
+  isAmazonGeneratedReturnSku,
+} from "@/lib/amazon/ignored-skus";
 import { costForSku, deriveTotals, splitVatInclusive } from "./amazon-pnl";
 import type {
   AdReport,
@@ -18,6 +22,9 @@ import type {
 import { VAT_RATE_DEFAULT } from "./types";
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
+
+/** Ads report rows with no SKU — kept as their own line, not spread onto matched SKUs. */
+export const BLANK_AD_SKU = "(ads without sku)";
 
 function positiveSales(p: PnL, sku: string): number {
   return Math.max(
@@ -57,10 +64,12 @@ export function computePerSku(input: {
   if (adReport) {
     for (const reportSku of Object.keys(adReport.spendBySku)) {
       if (allSkus.has(reportSku)) continue;
-      // Try parent fallback for amzn.gr children
-      if (reportSku.startsWith("amzn.gr.")) {
-        const parent = reportSku.slice("amzn.gr.".length).split("-")[0];
+      // Amazon return SKUs and ads attributed to them → fold onto parent when possible.
+      if (isAmazonGeneratedReturnSku(reportSku)) {
+        const parent = amazonGeneratedReturnParentSku(reportSku);
         if (parent && allSkus.has(parent)) continue;
+        // Still hide orphan AMZN.GR ad-only lines from the portal.
+        continue;
       }
       adOnlySkus.add(reportSku);
       allSkus.add(reportSku);
@@ -92,9 +101,10 @@ export function computePerSku(input: {
       let txSku: string | null = null;
       if (allSkus.has(reportSku)) {
         txSku = reportSku;
-      } else if (reportSku.startsWith("amzn.gr.")) {
-        const parent = reportSku.slice("amzn.gr.".length).split("-")[0];
+      } else if (isAmazonGeneratedReturnSku(reportSku)) {
+        const parent = amazonGeneratedReturnParentSku(reportSku);
         if (parent && allSkus.has(parent)) txSku = parent;
+        else continue; // drop orphan return-SKU ad spend from per-SKU table
       }
       if (!txSku) {
         // Should not normally happen since adOnlySkus added them; safety net.
@@ -106,12 +116,19 @@ export function computePerSku(input: {
       matchedSpend[txSku] = (matchedSpend[txSku] || 0) + spend;
     }
 
-    // Distribute blank-SKU spend (e.g. SB keyword campaigns) across matched
-    // SKUs proportionally to their report share.
-    const totalMatched = Object.values(matchedSpend).reduce((a, b) => a + b, 0);
+    // Keep each matched SKU at the report amount. Blank-SKU spend stays on its
+    // own ad-only line so MTP-WHT-SNG (etc.) is not inflated by other products.
     for (const [sku, spend] of Object.entries(matchedSpend)) {
-      const extra = totalMatched > 0 ? adBlankSkuSpend * (spend / totalMatched) : 0;
-      adAlloc[sku] = -(spend + extra);
+      adAlloc[sku] = -spend;
+    }
+    if (adBlankSkuSpend > 0) {
+      adOnlySkus.add(BLANK_AD_SKU);
+      allSkus.add(BLANK_AD_SKU);
+      adAlloc[BLANK_AD_SKU] = -adBlankSkuSpend;
+      if (!p.skuDescriptions[BLANK_AD_SKU]) {
+        p.skuDescriptions[BLANK_AD_SKU] =
+          "Advertising rows with no Advertised product SKU in the ads report";
+      }
     }
   } else {
     // Sales pro-rata fallback.
@@ -170,6 +187,8 @@ export function computePerSku(input: {
   // ------- Build SkuLine rows -------
   const lines: SkuLine[] = [];
   for (const sku of allSkus) {
+    // Never show Amazon-generated return/resale SKUs as their own lines.
+    if (isAmazonGeneratedReturnSku(sku)) continue;
     const units = p.skuUnits[sku] || 0;
     const refundUnits = p.skuRefundUnits[sku] || 0;
     const productSales = p.skuProductSales[sku] || 0;
@@ -179,12 +198,16 @@ export function computePerSku(input: {
 
     const cv = costForSku(cogsLookup, sku, defaultDateIso);
     let cogs = 0; // negative
+    let shippingCost = 0; // negative
+    let handlingCost = 0; // negative
     let costKnown = false;
     if (cv) {
       costKnown = true;
       // For per-SKU display we use the ex-VAT cost (matches account-level COGS line).
       const unitNet = cv.includesVat && vatRate > 0 ? cv.unitCost / (1 + vatRate) : cv.unitCost;
       cogs = -unitNet * units;
+      shippingCost = -(Number(cv.shippingCost) || 0) * units;
+      handlingCost = -(Number(cv.handlingCost) || 0) * units;
     }
 
     const [sellingEx] = splitVatInclusive(p.skuSellingFeesGross[sku] || 0, vatRate);
@@ -209,9 +232,10 @@ export function computePerSku(input: {
       subscriptionAllocVal +
       dealFeesAllocVal;
 
-    const grossProfit = netSales + cogs;
+    const productCosts = cogs + shippingCost + handlingCost;
+    const grossProfit = netSales + productCosts;
     const grossMargin = netSales !== 0 ? grossProfit / netSales : 0;
-    const netProfit = netSales + fbaReimbursements + cogs + totalAmazonFeesExvat;
+    const netProfit = netSales + fbaReimbursements + productCosts + totalAmazonFeesExvat;
     const netMargin = netSales !== 0 ? netProfit / netSales : 0;
 
     lines.push({
@@ -224,6 +248,8 @@ export function computePerSku(input: {
       postageCredits: round2(postageCredits),
       promoRebates: round2(promoRebates),
       cogs: round2(cogs),
+      shippingCost: round2(shippingCost),
+      handlingCost: round2(handlingCost),
       sellingFeesExvat: round2(sellingEx),
       fbaFeesExvat: round2(fbaEx),
       otherTxFeesExvat: round2(otherTxEx),

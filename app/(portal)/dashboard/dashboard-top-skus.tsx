@@ -1,3 +1,5 @@
+import { isAmazonGeneratedReturnSku } from "@/lib/amazon/ignored-skus";
+
 type TopSkuRow = {
   sku: string;
   description: string | null;
@@ -19,10 +21,11 @@ export default function DashboardTopSkus({
   currency: string;
   rows: TopSkuRow[];
 }) {
+  const visible = rows.filter((row) => !isAmazonGeneratedReturnSku(row.sku));
   return (
     <div className="rounded-2xl border border-slate-200 bg-white p-4">
       <h4 className="mb-3 text-sm font-semibold text-slate-800">Top SKUs by Net Profit</h4>
-      {rows.length === 0 ? (
+      {visible.length === 0 ? (
         <p className="text-sm text-slate-500">
           No per-SKU profitability data available for the selected period. Generate a report to populate.
         </p>
@@ -39,7 +42,7 @@ export default function DashboardTopSkus({
               </tr>
             </thead>
             <tbody>
-              {rows.map((row) => (
+              {visible.map((row) => (
                 <tr key={row.sku} className="border-t border-slate-100">
                   <td className="py-2 pr-4 font-mono text-xs">{row.sku}</td>
                   <td className="py-2 pr-4 text-slate-700" title={row.description || "—"}>

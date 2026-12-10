@@ -2,17 +2,21 @@
 
 import { useState, type ReactNode } from "react";
 
-type TabId = "generate" | "saved";
+type TabId = "saved" | "generate";
 
 type Props = {
   generate: ReactNode;
   saved: ReactNode;
   initialTab?: TabId;
-  /** When false, the Generate tab is hidden (e.g. client role). */
   showGenerate?: boolean;
 };
 
-export default function ReportsTabs({ generate, saved, initialTab = "saved", showGenerate = true }: Props) {
+export default function ReportsTabs({
+  generate,
+  saved,
+  initialTab = "saved",
+  showGenerate = true,
+}: Props) {
   const [tab, setTab] = useState<TabId>(showGenerate ? initialTab : "saved");
 
   const tabClass = (active: boolean) =>

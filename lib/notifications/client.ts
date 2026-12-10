@@ -7,6 +7,7 @@ export async function pushClientNotification(input: {
   body: string;
   level?: Level;
   link?: string;
+  accountId?: string;
   eventKey?: string;
 }) {
   try {
@@ -15,6 +16,9 @@ export async function pushClientNotification(input: {
       data: { user },
     } = await supabase.auth.getUser();
     if (!user) return;
+
+    const accountId = input.accountId || new URLSearchParams(window.location.search).get("accountId");
+    const link = input.link || (accountId ? `${window.location.pathname}${window.location.search}` : null);
 
     if (input.eventKey) {
       const { data: existing } = await supabase.from("notifications").select("id").eq("event_key", input.eventKey).maybeSingle();
@@ -26,7 +30,8 @@ export async function pushClientNotification(input: {
       title: input.title,
       body: input.body,
       level: input.level || "info",
-      link: input.link || null,
+      link,
+      account_id: accountId,
       event_key: input.eventKey || null,
     });
   } catch {

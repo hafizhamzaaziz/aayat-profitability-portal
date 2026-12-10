@@ -90,6 +90,12 @@ export type PnL = {
   rowsSkipped: number;
   deliveryServicesUnmatched: number;
   retrochargeUnmatched: number;
+
+  /**
+   * Set when a 20% account's sheet has no tax column and sales were split,
+   * or when the file is mixed and was left unchanged.
+   */
+  salesVatNote?: string;
 };
 
 /**
@@ -99,7 +105,9 @@ export type PnL = {
 export type DerivedTotals = {
   netSales: number;
   fbaReimbursements: number;
-  cogs: number;                          // negative
+  cogs: number;                          // negative product cost
+  shipping: number;                      // negative FBM shipping (ex-VAT cost line)
+  handling: number;                      // negative handling (non-VAT, no reclaim)
   grossProfit: number;
   totalAmazonFeesExvat: number;          // negative
   operatingProfit: number;
@@ -120,7 +128,7 @@ export type DerivedTotals = {
   inputVatDelivery: number;
   inputVatSubscription: number;
   inputVatAdvertising: number;
-  inputVatCogs: number;                  // from cogs lookup (positive)
+  inputVatCogs: number;                  // COGS + FBM shipping reclaim (positive)
   totalInputVatAmazonFees: number;
   totalInputVatIncludingCogs: number;
 
@@ -167,6 +175,8 @@ export type SkuLine = {
 
   // Direct costs (negative)
   cogs: number;
+  shippingCost: number;
+  handlingCost: number;
   sellingFeesExvat: number;
   fbaFeesExvat: number;
   otherTxFeesExvat: number;
@@ -201,12 +211,25 @@ export type SkuLine = {
   adOnly: boolean;
 };
 
+/** One blank-SKU ads group (same Advertised product name, no SKU). */
+export type BlankAdSkuRow = {
+  /** Advertised product name from the ads report (may be empty). */
+  productName: string;
+  /** Aggregated spend ex-VAT for this product name. */
+  spend: number;
+};
+
 /** Result of parsing an Amazon Ads campaign report. */
 export type AdReport = {
   /** {normalised SKU → spend ex-VAT, positive £}. Excludes blank-SKU rows. */
   spendBySku: Record<string, number>;
   /** Sum of rows with no SKU (e.g. SB keyword campaigns). */
   blankSkuSpend: number;
+  /**
+   * Blank-SKU rows grouped by Advertised product name (for the map-to-SKU modal).
+   * Sum of `spend` equals `blankSkuSpend`. Empty when rebuilt from DB without names.
+   */
+  blankSkuRows: BlankAdSkuRow[];
   /** Total spend across all rows (matches blankSkuSpend + sum of spendBySku). */
   totalSpend: number;
   /** Original filename (for the audit trail). */
@@ -236,6 +259,10 @@ export type CogsVersion = {
   unitCost: number;
   /** When true, unitCost is gross of VAT and we split out VAT for input-VAT reclaim. */
   includesVat: boolean;
+  /** Per-unit FBM shipping entered ex-VAT; reclaim uses cogs VAT %. */
+  shippingCost: number;
+  /** Per-unit handling for FBA and FBM. Non-VAT (no reclaim). */
+  handlingCost: number;
   effectiveFrom: string; // YYYY-MM-DD
 };
 export type CogsLookup = Map<string, CogsVersion[]>;

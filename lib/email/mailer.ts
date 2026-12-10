@@ -10,7 +10,7 @@ function resendClient() {
 }
 
 export function fromEmail() {
-  return process.env.NOTIFICATION_FROM_EMAIL || "Aayat Profitability Portal <hello@aayat.co>";
+  return process.env.NOTIFICATION_FROM_EMAIL || "Daybook <hello@aayat.co>";
 }
 
 export function isEmailConfigured() {
@@ -114,7 +114,7 @@ export async function sendPdfEmail(input: EmailWithAttachmentInput): Promise<Sen
       "",
       "The PDF report is attached.",
       "",
-      "— Aayat Profitability Portal",
+      "— Daybook",
       "hello@aayat.co  |  +44 7727 666043",
     ].join("\n");
 
@@ -172,7 +172,7 @@ function renderEmailHtml(args: {
           <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="max-width:620px;background:#ffffff;border:1px solid #ecd6e4;border-radius:14px;overflow:hidden;">
             <tr>
               <td style="background:linear-gradient(135deg,#401634,#6f2a57);padding:22px 24px;color:#ffffff;">
-                <p style="margin:0;font-size:12px;letter-spacing:0.12em;text-transform:uppercase;opacity:0.85;">Aayat Profitability Portal</p>
+                <p style="margin:0;font-size:12px;letter-spacing:0.12em;text-transform:uppercase;opacity:0.85;">Daybook</p>
                 <h1 style="margin:6px 0 0 0;font-size:20px;font-weight:600;line-height:1.3;">${escapeHtml(args.title)}</h1>
                 <p style="margin:6px 0 0 0;font-size:14px;opacity:0.9;">
                   ${escapeHtml(args.accountName)}${args.periodLabel ? ` &nbsp;•&nbsp; ${escapeHtml(args.periodLabel)}` : ""}
@@ -205,6 +205,43 @@ function renderEmailHtml(args: {
     </table>
   </body>
 </html>`;
+}
+
+export async function sendNoticeEmail(input: {
+  recipients: Recipient[];
+  subject: string;
+  accountName: string;
+  intro: string;
+  actionUrl?: string;
+}): Promise<SendResult> {
+  const client = resendClient();
+  if (!client) return { sent: false, recipients: [], skipped: "RESEND_API_KEY not configured" };
+  const to = Array.from(new Set(input.recipients.map((r) => r.email).filter((e) => e && e.includes("@"))));
+  if (to.length === 0) return { sent: false, recipients: [], skipped: "No recipients with a valid email" };
+  const link = input.actionUrl
+    ? `<p style="margin:18px 0 0 0;"><a href="${escapeHtml(input.actionUrl)}" style="display:inline-block;background:#401634;color:#ffffff;text-decoration:none;border-radius:10px;padding:10px 14px;font-size:14px;font-weight:600;">Open the task</a></p>`
+    : "";
+  const html = `<!doctype html>
+<html lang="en"><body style="margin:0;padding:0;background:#f7eef4;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#1f2937;">
+<table role="presentation" width="100%" style="background:#f7eef4;padding:24px 12px;"><tr><td align="center">
+<table role="presentation" width="100%" style="max-width:620px;background:#ffffff;border:1px solid #ecd6e4;border-radius:14px;overflow:hidden;">
+<tr><td style="background:linear-gradient(135deg,#401634,#6f2a57);padding:22px 24px;color:#ffffff;">
+<p style="margin:0;font-size:12px;letter-spacing:0.12em;text-transform:uppercase;opacity:0.85;">Daybook</p>
+<h1 style="margin:6px 0 0 0;font-size:20px;font-weight:600;line-height:1.3;">${escapeHtml(input.subject)}</h1>
+<p style="margin:6px 0 0 0;font-size:14px;opacity:0.9;">${escapeHtml(input.accountName)}</p>
+</td></tr>
+<tr><td style="padding:22px 24px;font-size:15px;line-height:1.55;">
+<p style="margin:0 0 12px 0;">${escapeHtml(input.intro).replace(/\n/g, "<br/>")}</p>
+${link}
+</td></tr>
+<tr><td style="background:#f7eef4;padding:14px 24px;border-top:1px solid #ecd6e4;color:#6b7280;font-size:12px;">
+Daybook &nbsp;•&nbsp; <a href="mailto:hello@aayat.co" style="color:#6f2a57;text-decoration:none;">hello@aayat.co</a>
+</td></tr>
+</table></td></tr></table></body></html>`;
+  const text = [input.accountName, "", input.intro, input.actionUrl ? `\n${input.actionUrl}` : "", "", "— Daybook"].join("\n");
+  const result = await client.emails.send({ from: fromEmail(), to, subject: input.subject, text, html });
+  const id = (result as { data?: { id?: string } | null })?.data?.id || (result as { id?: string }).id;
+  return { sent: true, recipients: to, messageId: id };
 }
 
 function escapeHtml(input: string) {

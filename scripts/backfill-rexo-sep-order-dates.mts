@@ -60,7 +60,7 @@ async function main() {
   console.log(`Order rows: ${orderRows.length}, unique orders: ${new Set(orderIds).size}`);
 
   const { client, marketplaceIds } = await loadSpApiClient(ACCOUNT_ID);
-  const dates = await fetchPurchaseDatesByOrderId({ client, marketplaceIds, orderIds });
+  const { dates } = await fetchPurchaseDatesByOrderId({ client, marketplaceIds, orderIds });
   console.log(`Purchase dates fetched: ${dates.size}`);
 
   let stamped = 0;

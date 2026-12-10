@@ -16,10 +16,10 @@ const sora = Sora({
 
 export const metadata: Metadata = {
   title: {
-    default: "Aayat Profitability Portal",
-    template: "%s | Aayat Profitability Portal",
+    default: "Daybook",
+    template: "%s | Daybook",
   },
-  description: "Internal and client dashboard for Amazon & Temu profitability",
+  description: "Sales, stock, and the day’s work",
   icons: {
     icon: "/favicon-aayat.png",
     apple: "/favicon-aayat.png",

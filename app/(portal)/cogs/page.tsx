@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import { requireAuth } from "@/lib/auth/guards";
 import type { UserRole } from "@/lib/types/auth";
 import { getAccountByIdForRole } from "@/lib/data/accounts";
-import CogsTable from "./cogs-table";
-import SkuMappingsPanel from "./sku-mappings-panel";
+import AmazonListingsPanel from "./amazon-listings-panel";
+import ChannelOnlyCosts from "./channel-only-costs";
 
 export const metadata: Metadata = {
   title: "COGS",
@@ -52,8 +52,11 @@ export default async function CogsPage({
       <p className="text-slate-600">
         Account: <span className="font-semibold">{account.name}</span>
       </p>
-      <CogsTable accountId={account.id} canEdit={canEdit} />
-      <SkuMappingsPanel accountId={account.id} canEdit={canEdit} />
+      <p className="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-600">
+        Costs and effective dates sit on the product. Ticking a Temu or TikTok SKU onto an Amazon row shares that cost. Products that are only on Temu or TikTok are listed underneath.
+      </p>
+      <AmazonListingsPanel accountId={account.id} canEdit={canEdit} vatRatePct={Number(account.vat_rate ?? 20)} />
+      <ChannelOnlyCosts accountId={account.id} canEdit={canEdit} vatRatePct={Number(account.vat_rate ?? 20)} />
     </div>
   );
 }

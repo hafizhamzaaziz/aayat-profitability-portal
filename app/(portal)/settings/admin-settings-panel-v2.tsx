@@ -3,12 +3,22 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createClient } from "@/lib/supabase/client";
+import { playNotificationChime, unlockNotificationAudio } from "@/lib/notifications/chime";
 import type { UserRole } from "@/lib/types/auth";
 import FileDropzone from "@/components/ui/file-dropzone";
 import AuditEventsPanel from "./audit-events-panel";
+import BulkAmazonSyncPanel from "./bulk-amazon-sync-panel";
 
 type UserRow = { id: string; full_name: string; email: string; role: UserRole };
-type AccountRow = { id: string; name: string; currency: string; vat_rate: number; assigned_client_id: string | null; logo_url: string | null };
+type AccountRow = {
+  id: string;
+  name: string;
+  currency: string;
+  vat_rate: number;
+  assigned_client_id: string | null;
+  logo_url: string | null;
+  is_active: boolean;
+};
 type InventoryDefaultsRow = {
   account_id: string;
   lead_time_days: number | null;
@@ -38,6 +48,7 @@ type AmazonCredential = {
   connected_at: string;
   last_synced_at: string | null;
   last_sync_error: string | null;
+  finance_synced_through: string | null;
 };
 type AmazonAdsCredential = {
   account_id: string;
@@ -117,12 +128,12 @@ export default function AdminSettingsPanelV2({
         { data: defaultsData, error: defaultsError },
       ] = await Promise.all([
         supabase.from("users").select("id, full_name, email, role").order("full_name", { ascending: true }),
-        supabase.from("accounts").select("id, name, currency, vat_rate, assigned_client_id, logo_url").order("name", { ascending: true }),
+        supabase.from("accounts").select("id, name, currency, vat_rate, assigned_client_id, logo_url, is_active").order("name", { ascending: true }),
         supabase.from("account_team_members").select("account_id, team_id"),
         supabase.from("account_client_members").select("account_id, client_id"),
         supabase
           .from("account_amazon_credentials")
-          .select("account_id, provider, selling_partner_id, connected_at, last_synced_at, last_sync_error, ads_profile_ids, ads_advertiser_name")
+          .select("account_id, provider, selling_partner_id, connected_at, last_synced_at, last_sync_error, finance_synced_through, ads_profile_ids, ads_advertiser_name")
           .in("provider", ["sp-api", "ads-api"]),
         supabase
           .from("inventory_defaults")
@@ -281,19 +292,14 @@ export default function AdminSettingsPanelV2({
       }
       if (!resolvedId) throw new Error("Could not resolve the account id after save.");
 
-      // Upload a freshly selected logo, then point the account at its public URL.
       if (accountLogoFile) {
-        const extension = accountLogoFile.name.split(".").pop() || "png";
-        const filePath = `${resolvedId}/${Date.now()}.${extension}`;
-        const { error: uploadError } = await supabase.storage
-          .from("account_logos")
-          .upload(filePath, accountLogoFile, { upsert: true });
-        if (uploadError) throw uploadError;
-        const { data: publicData } = supabase.storage.from("account_logos").getPublicUrl(filePath);
-        const newLogoUrl = publicData.publicUrl;
-        const { error: logoUpdateError } = await supabase.from("accounts").update({ logo_url: newLogoUrl }).eq("id", resolvedId);
-        if (logoUpdateError) throw logoUpdateError;
-        setAccountForm((p) => ({ ...p, logoUrl: newLogoUrl }));
+        const body = new FormData();
+        body.set("accountId", resolvedId);
+        body.set("file", accountLogoFile);
+        const response = await fetch("/api/accounts/logo", { method: "POST", body });
+        if (!response.ok) throw new Error((await response.text()) || "Could not upload the logo.");
+        const payload = (await response.json()) as { url?: string };
+        if (payload.url) setAccountForm((p) => ({ ...p, logoUrl: payload.url || "" }));
         setAccountLogoFile(null);
       }
 
@@ -376,6 +382,19 @@ export default function AdminSettingsPanelV2({
     notifyAccountsUpdated();
   };
 
+  const toggleAccountActive = async (account: AccountRow) => {
+    const next = !(account.is_active !== false);
+    const supabase = createClient();
+    const { error: updateError } = await supabase
+      .from("accounts")
+      .update({ is_active: next, updated_at: new Date().toISOString() })
+      .eq("id", account.id);
+    if (updateError) return setError(updateError.message);
+    setAccounts((list) => list.map((row) => (row.id === account.id ? { ...row, is_active: next } : row)));
+    setMessage(next ? `${account.name} is active.` : `${account.name} is inactive — hidden from the account dropdown and skipped by sync.`);
+    notifyAccountsUpdated();
+  };
+
   const deleteUser = async (id: string) => {
     if (!window.confirm("Delete this user?")) return;
     const response = await fetch("/api/admin/users", {
@@ -395,10 +414,64 @@ export default function AdminSettingsPanelV2({
       {error ? <p className="rounded-2xl bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p> : null}
 
       {view === "all" || view === "accounts" ? (
-      <section className="rounded-2xl border border-slate-200 bg-white p-4">
-        <div className="mb-3 flex items-center justify-between"><h4 className="text-lg font-semibold">Accounts Management</h4><button onClick={openCreateAccount} className="rounded-lg bg-[var(--md-primary)] px-3 py-1.5 text-sm font-semibold text-white">Create</button></div>
-        {loading && accounts.length === 0 ? <p className="text-sm text-slate-500">Loading accounts...</p> : <div className="space-y-2">{accounts.map((a) => <div key={a.id} className="flex items-center justify-between rounded-xl bg-slate-50 px-3 py-2 text-sm"><span>{a.name}</span><div className="flex gap-2"><button onClick={() => openEditAccount(a)} className="rounded-lg bg-slate-100 px-3 py-1 text-xs font-semibold">Edit</button><button onClick={() => void deleteAccount(a.id)} className="rounded-lg bg-red-50 px-3 py-1 text-xs font-semibold text-red-700">Delete</button></div></div>)}</div>}
-      </section>
+        <>
+          <BulkAmazonSyncPanel />
+          <section className="rounded-2xl border border-slate-200 bg-white p-4">
+            <div className="mb-3 flex items-center justify-between"><h4 className="text-lg font-semibold">Accounts Management</h4><button onClick={openCreateAccount} className="rounded-lg bg-[var(--md-primary)] px-3 py-1.5 text-sm font-semibold text-white">Create</button></div>
+            {loading && accounts.length === 0 ? (
+              <p className="text-sm text-slate-500">Loading accounts...</p>
+            ) : (
+              <div className="space-y-2">
+                {accounts.map((a) => {
+                  const active = a.is_active !== false;
+                  return (
+                    <div
+                      key={a.id}
+                      className={`flex items-center justify-between rounded-xl px-3 py-2 text-sm ${
+                        active ? "bg-slate-50" : "bg-slate-100/80 opacity-80"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <span className="font-medium text-slate-900">{a.name}</span>
+                        <span
+                          className={`ml-2 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                            active ? "bg-emerald-100 text-emerald-800" : "bg-slate-200 text-slate-600"
+                          }`}
+                        >
+                          {active ? "Active" : "Inactive"}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void toggleAccountActive(a)}
+                          className={`rounded-lg px-3 py-1 text-xs font-semibold ${
+                            active
+                              ? "bg-amber-50 text-amber-800 ring-1 ring-amber-200"
+                              : "bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200"
+                          }`}
+                          title={
+                            active
+                              ? "Mark inactive — hide from dropdown and skip syncs"
+                              : "Mark active — show in dropdown and include in syncs"
+                          }
+                        >
+                          {active ? "Set inactive" : "Set active"}
+                        </button>
+                        <button onClick={() => openEditAccount(a)} className="rounded-lg bg-slate-100 px-3 py-1 text-xs font-semibold">
+                          Edit
+                        </button>
+                        <button onClick={() => void deleteAccount(a.id)} className="rounded-lg bg-red-50 px-3 py-1 text-xs font-semibold text-red-700">
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </>
       ) : null}
 
       {view === "all" || view === "users" ? (
@@ -890,6 +963,7 @@ function AmazonConnectionPanel({
   type TestResult = {
     ok: boolean;
     error?: string;
+    warning?: string | null;
     region?: string;
     sellingPartnerId?: string | null;
     marketplaces?: Array<{ id: string; name: string; country: string; currency: string; participating: boolean; suspended: boolean }>;
@@ -917,25 +991,214 @@ function AmazonConnectionPanel({
         warnings: string[];
       }
     | { ok: false; error: string };
-  const today = new Date().toISOString().slice(0, 10);
-  const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-  const [syncFrom, setSyncFrom] = useState(ninetyDaysAgo);
-  const [syncTo, setSyncTo] = useState(today);
+  // Default to the previous calendar month so Ops can sync a full 30/31-day
+  // period in one click. Long ranges are auto-split into ≤14-day server pulls
+  // (merged server-side) so Vercel timeouts don't block a month backfill.
+  const previousCalendarMonth = (): { from: string; to: string } => {
+    const now = new Date();
+    const firstOfThisMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const lastOfPrev = new Date(firstOfThisMonth.getTime() - 24 * 60 * 60 * 1000);
+    const y = lastOfPrev.getUTCFullYear();
+    const m = lastOfPrev.getUTCMonth();
+    const from = `${y}-${String(m + 1).padStart(2, "0")}-01`;
+    const lastDay = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+    const to = `${y}-${String(m + 1).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
+    return { from, to };
+  };
+  const initialMonth = previousCalendarMonth();
+  const [syncFrom, setSyncFrom] = useState(initialMonth.from);
+  const [syncTo, setSyncTo] = useState(initialMonth.to);
   const [syncing, setSyncing] = useState(false);
+  const [syncProgress, setSyncProgress] = useState<string | null>(null);
   const [syncResult, setSyncResult] = useState<SyncResult | null>(null);
+  const [backgroundRunId, setBackgroundRunId] = useState<string | null>(null);
+  const backgroundRangeRef = useRef<{ from: string; to: string } | null>(null);
+
+  // Re-open Settings mid-sync: restore the running job so Sync stays blocked.
+  useEffect(() => {
+    let cancelled = false;
+    const restore = async () => {
+      const supabase = createClient();
+      const { data } = await supabase
+        .from("amazon_sync_runs")
+        .select("id, range_from, range_to, status, phase, finance_days_done, finance_days_total")
+        .eq("account_id", accountId)
+        .eq("status", "running")
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (cancelled || !data) return;
+      backgroundRangeRef.current = {
+        from: String(data.range_from),
+        to: String(data.range_to),
+      };
+      setSyncFrom(String(data.range_from));
+      setSyncTo(String(data.range_to));
+      setBackgroundRunId(String(data.id));
+      setSyncResult(null);
+      if (data.phase === "finance") {
+        setSyncProgress(
+          `Sync in progress: Finance ${data.finance_days_done}/${data.finance_days_total} days (${data.range_from} → ${data.range_to}). Don’t start another Sync — it will cancel this one.`
+        );
+      } else {
+        setSyncProgress(
+          `Sync in progress: ${data.phase} (${data.range_from} → ${data.range_to}). Don’t start another Sync — it will cancel this one.`
+        );
+      }
+    };
+    void restore();
+    return () => {
+      cancelled = true;
+    };
+  }, [accountId]);
+
+  const parseApiJson = async <T,>(res: Response): Promise<T> => {
+    const text = await res.text();
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      const trimmed = text.trim().slice(0, 280);
+      const looksTimeout =
+        res.status === 504 ||
+        res.status === 502 ||
+        /^An error o/i.test(trimmed) ||
+        /FUNCTION_INVOCATION_TIMEOUT|Task timed out|timed out|timeout/i.test(trimmed);
+      throw new Error(
+        looksTimeout
+          ? "SLICE_TIMEOUT"
+          : trimmed || `HTTP ${res.status}`
+      );
+    }
+  };
+
+  // While Settings stays open, actively advance the run (tick) AND refresh
+  // progress. That way a sync never sits at 0/N waiting on cron. Leaving the
+  // page is fine — the worker self-chains and pg_cron finish the job.
+  useEffect(() => {
+    if (!backgroundRunId) return;
+    let cancelled = false;
+    let ticking = false;
+    const supabase = createClient();
+
+    const applyRun = (run: {
+      status: string;
+      phase: string;
+      finance_days_done: number;
+      finance_days_total: number;
+      last_error: string | null;
+      warnings: unknown;
+      result: unknown;
+    }) => {
+      if (cancelled) return;
+      const range = backgroundRangeRef.current || { from: syncFrom, to: syncTo };
+      if (run.status === "running") {
+        const phase = run.phase;
+        if (phase === "finance") {
+          setSyncProgress(
+            `Background sync: Finance ${run.finance_days_done}/${run.finance_days_total} days…`
+          );
+        } else if (phase === "finalize") {
+          setSyncProgress("Background sync: rebuilding month P&L…");
+        } else {
+          setSyncProgress(`Background sync: ${phase}…`);
+        }
+        return;
+      }
+      setBackgroundRunId(null);
+      setSyncProgress(null);
+      if (run.status === "done") {
+        const warnings = Array.isArray(run.warnings) ? run.warnings.map(String) : [];
+        const totalRows = Number((run.result as { totalRows?: number } | null)?.totalRows || 0);
+        unlockNotificationAudio();
+        playNotificationChime();
+        setSyncResult({
+          ok: true,
+          range,
+          totalEvents: run.finance_days_done || 0,
+          totalRows,
+          reports: totalRows
+            ? [
+                {
+                  reportId: "sp_api",
+                  periodStart: range.from,
+                  periodEnd: range.to,
+                  rowsInserted: totalRows,
+                  netProfit: 0,
+                  outputVat: 0,
+                  inputVat: 0,
+                },
+              ]
+            : [],
+          warnings: [
+            `Fresh sync ${range.from}→${range.to}: finished in the background. Check the bell for the notification.`,
+            ...warnings,
+          ],
+        });
+        return;
+      }
+      setSyncResult({
+        ok: false,
+        error: run.last_error || "Amazon sync failed.",
+      });
+    };
+
+    const poll = async () => {
+      const { data } = await supabase
+        .from("amazon_sync_runs")
+        .select("status, phase, finance_days_done, finance_days_total, last_error, warnings, result")
+        .eq("id", backgroundRunId)
+        .maybeSingle();
+      if (data) applyRun(data as Parameters<typeof applyRun>[0]);
+      return data;
+    };
+
+    // Poll DB only — do not tick from the browser. Parallel UI ticks + worker
+    // self-chain were saturating Postgres and breaking login.
+    const refresh = async () => {
+      if (cancelled || ticking) return;
+      ticking = true;
+      try {
+        await poll();
+      } finally {
+        ticking = false;
+      }
+    };
+
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 20_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [backgroundRunId, syncFrom, syncTo]);
 
   const runSync = async () => {
     setSyncing(true);
     setSyncResult(null);
+    setSyncProgress("Queuing Amazon sync…");
     try {
-      const res = await fetch("/api/amazon/sync", {
+      const startRes = await fetch("/api/amazon/sync/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accountId, from: syncFrom, to: syncTo }),
+        body: JSON.stringify({ accountId, from: syncFrom, to: syncTo, forceRefresh: true }),
       });
-      const json = (await res.json()) as SyncResult;
-      setSyncResult(json);
+      const startJson = await parseApiJson<{
+        ok: boolean;
+        error?: string;
+        queued?: boolean;
+        run?: { id: string };
+      }>(startRes);
+      if (!startJson.ok) throw new Error(startJson.error || "Could not start Amazon sync.");
+      backgroundRangeRef.current = { from: syncFrom, to: syncTo };
+      if (startJson.run?.id) setBackgroundRunId(startJson.run.id);
+      setSyncProgress(
+        startJson.queued
+          ? `Queued for ${syncFrom} → ${syncTo}. Another account is syncing first — this one starts automatically. You can leave this page.`
+          : `Sync started for ${syncFrom} → ${syncTo}. One account runs at a time. You can leave this page — we'll notify you when it's done.`
+      );
     } catch (err) {
+      setBackgroundRunId(null);
+      setSyncProgress(null);
       setSyncResult({ ok: false, error: err instanceof Error ? err.message : "Network error." });
     } finally {
       setSyncing(false);
@@ -947,7 +1210,7 @@ function AmazonConnectionPanel({
     setTestResult(null);
     try {
       const res = await fetch(`/api/amazon/test?accountId=${encodeURIComponent(accountId)}`);
-      const json = (await res.json()) as TestResult;
+      const json = await parseApiJson<TestResult>(res);
       setTestResult(json);
     } catch (err) {
       setTestResult({ ok: false, error: err instanceof Error ? err.message : "Network error." });
@@ -1019,6 +1282,19 @@ function AmazonConnectionPanel({
           <div>
             <span className="text-slate-500">Last sync: </span>
             {credential.last_synced_at ? new Date(credential.last_synced_at).toLocaleString() : "—"}
+            {credential.last_synced_at && Date.now() - new Date(credential.last_synced_at).getTime() > 7 * 24 * 60 * 60 * 1000 ? (
+              <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800">
+                Stale (&gt;7d) — run Sync
+              </span>
+            ) : credential.last_synced_at ? (
+              <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-700">
+                Manual sync only
+              </span>
+            ) : null}
+          </div>
+          <div>
+            <span className="text-slate-500">Finance watermark: </span>
+            {credential.finance_synced_through || "—"}
           </div>
           {credential.last_sync_error ? (
             <div className="mt-1 rounded bg-red-50 px-2 py-1 text-red-700">
@@ -1111,6 +1387,9 @@ function AmazonConnectionPanel({
                     <> · Seller <code>{testResult.sellingPartnerId}</code></>
                   ) : null}
                 </div>
+                {testResult.warning ? (
+                  <div className="text-amber-800">{testResult.warning}</div>
+                ) : null}
                 {testResult.marketplaces && testResult.marketplaces.length > 0 ? (
                   <div>
                     Marketplaces participating:{" "}
@@ -1148,8 +1427,8 @@ function AmazonConnectionPanel({
             )
           ) : (
             <p className="text-xs text-slate-500">
-              Validates the stored refresh token by calling getMarketplaceParticipations and a one-page
-              orders sample. Also refreshes the connection&apos;s sync status.
+              Validates the stored refresh token (Sellers marketplace list when allowed, otherwise stored
+              marketplace IDs) plus a one-page orders sample. Also refreshes sync status.
             </p>
           )}
         </div>
@@ -1161,9 +1440,8 @@ function AmazonConnectionPanel({
             <div>
               <p className="text-xs font-semibold text-slate-700">Sync data from Amazon</p>
               <p className="text-xs text-slate-500">
-                Pulls Finance events (orders, refunds, fees, adjustments) from SP-API and creates one
-                report per calendar month. Tagged <code className="rounded bg-slate-100 px-1">sp_api</code>{" "}
-                so manual uploads aren&apos;t overwritten.
+                Pulls Finance events from SP-API for the dates below. Accounts run one at a time in the
+                background so the database stays responsive. You can leave this page.
               </p>
             </div>
           </div>
@@ -1188,14 +1466,37 @@ function AmazonConnectionPanel({
             </div>
             <button
               type="button"
-              onClick={() => void runSync()}
-              disabled={syncing || !syncFrom || !syncTo || syncFrom > syncTo}
-              className="rounded-lg bg-[var(--md-primary)] px-4 py-2 text-sm font-semibold text-white disabled:opacity-60"
-              title="Backfill financial events for the chosen date range."
+              onClick={() => {
+                const m = previousCalendarMonth();
+                setSyncFrom(m.from);
+                setSyncTo(m.to);
+              }}
+              disabled={syncing || Boolean(backgroundRunId)}
+              className="rounded-lg bg-slate-100 px-3 py-2 text-xs font-semibold text-slate-700 disabled:opacity-60"
+              title="Set From/To to the previous calendar month."
             >
-              {syncing ? "Syncing… (may take 1–3 min)" : "Sync from Amazon"}
+              Previous month
+            </button>
+            <button
+              type="button"
+              onClick={() => void runSync()}
+              disabled={syncing || Boolean(backgroundRunId) || !syncFrom || !syncTo || syncFrom > syncTo}
+              className="rounded-lg bg-[var(--md-primary)] px-4 py-2 text-sm font-semibold text-white disabled:opacity-60"
+              title={
+                backgroundRunId
+                  ? "A sync is already running for this account."
+                  : "Queue a background Finance sync for the chosen date range. You'll get a notification when it finishes."
+              }
+            >
+              {syncing ? "Queuing…" : backgroundRunId ? "Sync in progress…" : "Sync from Amazon"}
             </button>
           </div>
+          <p className="mt-2 text-[11px] text-slate-500">
+            To sync every connected account at once, use <strong>Bulk Amazon sync</strong> above the accounts list.
+          </p>
+          {syncProgress && !syncResult ? (
+            <div className="mt-3 rounded-lg bg-sky-50 px-3 py-2 text-xs text-sky-900">{syncProgress}</div>
+          ) : null}
           {syncResult ? (
             syncResult.ok ? (
               <div className="mt-3 space-y-1 rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
@@ -1360,6 +1661,15 @@ function AmazonAdsConnectionPanel({
     skuCount: number;
     totalSpendExvat: number;
   };
+  type AdsJobStatusRow = {
+    id: string;
+    kind: string;
+    country: string;
+    startDate: string;
+    endDate: string;
+    amazonStatus: string;
+    ageMinutes: number;
+  };
   type SyncPhase = "idle" | "starting" | "collecting" | "done" | "error";
   type SyncState = {
     phase: SyncPhase;
@@ -1371,6 +1681,8 @@ function AmazonAdsConnectionPanel({
     reports: AdsSyncReport[];
     warnings: string[];
     error: string | null;
+    jobStatuses: AdsJobStatusRow[];
+    pollNote: string | null;
   };
   const emptySyncState: SyncState = {
     phase: "idle",
@@ -1382,6 +1694,8 @@ function AmazonAdsConnectionPanel({
     reports: [],
     warnings: [],
     error: null,
+    jobStatuses: [],
+    pollNote: null,
   };
   const today = new Date().toISOString().slice(0, 10);
   const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
@@ -1408,17 +1722,200 @@ function AmazonAdsConnectionPanel({
     setSelectedCountries((prev) => (prev.includes(c) ? prev.filter((x) => x !== c) : [...prev, c]));
   // Cancellation flag so polling stops if the component unmounts / modal closes.
   const syncCancelled = useRef(false);
+  const adsCollectLoopActive = useRef(false);
   useEffect(() => {
     return () => {
       syncCancelled.current = true;
     };
   }, []);
 
+  const pollAdsCollectOnce = async (): Promise<{
+    ok: boolean;
+    pending: number;
+    completed: number;
+    failed: number;
+    reports: AdsSyncReport[];
+    warnings: string[];
+    jobStatuses: AdsJobStatusRow[];
+    error?: string;
+  }> => {
+    const cres = await fetch("/api/amazon/ads/collect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ accountId }),
+    });
+    const c = (await cres.json()) as
+      | {
+          ok: boolean;
+          pending: number;
+          completed: number;
+          failed: number;
+          reports: AdsSyncReport[];
+          warnings: string[];
+          jobStatuses?: AdsJobStatusRow[];
+          error?: string;
+        }
+      | { ok: false; error: string };
+    if (!c.ok && !("pending" in c)) {
+      return {
+        ok: false,
+        pending: 0,
+        completed: 0,
+        failed: 0,
+        reports: [],
+        warnings: [],
+        jobStatuses: [],
+        error: c.error || "Collect failed",
+      };
+    }
+    return {
+      ok: Boolean(c.ok),
+      pending: "pending" in c ? c.pending : 0,
+      completed: "completed" in c ? c.completed : 0,
+      failed: "failed" in c ? c.failed : 0,
+      reports: "reports" in c ? c.reports || [] : [],
+      warnings: "warnings" in c ? c.warnings || [] : [],
+      jobStatuses: "jobStatuses" in c ? c.jobStatuses || [] : [],
+      error: c.error,
+    };
+  };
+
+  const runAdsCollectLoop = async (seed: {
+    range: { from: string; to: string };
+    jobsRequested: number;
+    warnings: string[];
+  }) => {
+    if (adsCollectLoopActive.current) return;
+    adsCollectLoopActive.current = true;
+    syncCancelled.current = false;
+    const reports: AdsSyncReport[] = [];
+    const warnings = [...seed.warnings];
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    // Immediate first poll, then every 5s (~10 min headroom).
+    const maxAttempts = 120;
+    try {
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        if (syncCancelled.current) return;
+        if (attempt > 0) await sleep(5000);
+        if (syncCancelled.current) return;
+
+        setSync((s) => ({
+          ...s,
+          pollNote: `Checking Amazon… attempt ${attempt + 1}`,
+        }));
+
+        let c: Awaited<ReturnType<typeof pollAdsCollectOnce>>;
+        try {
+          c = await pollAdsCollectOnce();
+        } catch (err) {
+          warnings.push(`Collect attempt failed: ${err instanceof Error ? err.message : String(err)}`);
+          setSync((s) => ({ ...s, warnings: [...warnings], pollNote: "Collect network error — retrying…" }));
+          continue;
+        }
+        if (c.error && c.pending === 0 && c.completed === 0 && c.jobStatuses.length === 0) {
+          warnings.push(`Collect attempt failed: ${c.error}`);
+          setSync((s) => ({ ...s, warnings: [...warnings] }));
+          continue;
+        }
+        for (const r of c.reports) {
+          if (!reports.some((x) => x.reportId === r.reportId)) reports.push(r);
+        }
+        for (const w of c.warnings) if (!warnings.includes(w)) warnings.push(w);
+        const ready = Math.max(0, seed.jobsRequested - c.pending);
+        setSync((s) => ({
+          ...s,
+          phase: c.pending > 0 ? "collecting" : "done",
+          pending: c.pending,
+          completed: ready,
+          failed: s.failed + c.failed,
+          reports: [...reports],
+          warnings: [...warnings],
+          jobStatuses: c.jobStatuses,
+          pollNote:
+            c.pending > 0
+              ? `Amazon still generating ${c.pending} report(s). Checked ${attempt + 1}× — you can leave; cron continues every 15 minutes.`
+              : "All reports ready — folding into P&L…",
+        }));
+        if (c.pending === 0) return;
+      }
+      setSync((s) => ({
+        ...s,
+        phase: "done",
+        pollNote: null,
+        warnings: [
+          ...s.warnings,
+          "Still collecting in the background — Amazon hasn't finished generating all reports. They'll be ingested automatically; re-open this panel later to confirm.",
+        ],
+      }));
+    } finally {
+      adsCollectLoopActive.current = false;
+    }
+  };
+
+  // Resume an in-flight Ads collect when Settings is reopened.
+  useEffect(() => {
+    let cancelled = false;
+    const restore = async () => {
+      const supabase = createClient();
+      const { data: jobs } = await supabase
+        .from("ads_report_jobs")
+        .select("id, batch_id, start_date, end_date, report_kind, country_code, requested_at, status")
+        .eq("account_id", accountId)
+        .eq("status", "requested")
+        .order("requested_at", { ascending: false })
+        .limit(40);
+      if (cancelled || !jobs?.length) return;
+      const newestBatch = String(jobs[0].batch_id);
+      const batchJobs = jobs.filter((j) => String(j.batch_id) === newestBatch);
+      const from = batchJobs.reduce(
+        (min, j) => (String(j.start_date) < min ? String(j.start_date) : min),
+        String(batchJobs[0].start_date)
+      );
+      const to = batchJobs.reduce(
+        (max, j) => (String(j.end_date) > max ? String(j.end_date) : max),
+        String(batchJobs[0].end_date)
+      );
+      setSyncFrom(from);
+      setSyncTo(to);
+      setSync({
+        ...emptySyncState,
+        phase: "collecting",
+        range: { from, to },
+        jobsRequested: batchJobs.length,
+        pending: batchJobs.length,
+        jobStatuses: batchJobs.map((j) => ({
+          id: String(j.id),
+          kind: String(j.report_kind || "sp").toUpperCase(),
+          country: String(j.country_code || ""),
+          startDate: String(j.start_date || ""),
+          endDate: String(j.end_date || ""),
+          amazonStatus: "QUEUED",
+          ageMinutes: Math.max(
+            0,
+            Math.round((Date.now() - new Date(String(j.requested_at)).getTime()) / 60_000)
+          ),
+        })),
+        pollNote: "Resumed in-progress Ads sync — checking Amazon…",
+        warnings: ["A previous Ads sync was still waiting on Amazon. Resumed collection."],
+      });
+      void runAdsCollectLoop({
+        range: { from, to },
+        jobsRequested: batchJobs.length,
+        warnings: ["A previous Ads sync was still waiting on Amazon. Resumed collection."],
+      });
+    };
+    void restore();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountId]);
+
   const runSync = async () => {
+    if (syncing) return;
     syncCancelled.current = false;
     setSync({ ...emptySyncState, phase: "starting" });
     try {
-      // Phase 1 — request the reports (returns fast).
       const res = await fetch("/api/amazon/ads/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1446,70 +1943,20 @@ function AmazonAdsConnectionPanel({
         return;
       }
 
-      const reports: AdsSyncReport[] = [];
-      const warnings = [...start.warnings];
       setSync({
         ...emptySyncState,
         phase: "collecting",
         range: start.range,
         jobsRequested: start.jobsRequested,
         pending: start.jobsRequested,
-        warnings,
+        warnings: [...start.warnings],
+        pollNote: "Reports requested — checking Amazon now…",
       });
-
-      // Phase 2 — poll the collect endpoint until no jobs remain pending.
-      const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-      const maxAttempts = 80; // ~13 min at 10s spacing — generous headroom.
-      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-        if (syncCancelled.current) return;
-        await sleep(10000);
-        if (syncCancelled.current) return;
-        const cres = await fetch("/api/amazon/ads/collect", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ accountId }),
-        });
-        const c = (await cres.json()) as
-          | {
-              ok: true;
-              pending: number;
-              completed: number;
-              failed: number;
-              finalized: boolean;
-              reports: AdsSyncReport[];
-              warnings: string[];
-            }
-          | { ok: false; error: string };
-        if (!c.ok) {
-          // A transient collect error shouldn't abort — keep polling, but
-          // surface it.
-          warnings.push(`Collect attempt failed: ${c.error}`);
-          setSync((s) => ({ ...s, warnings: [...warnings] }));
-          continue;
-        }
-        for (const r of c.reports) {
-          if (!reports.some((x) => x.reportId === r.reportId)) reports.push(r);
-        }
-        for (const w of c.warnings) if (!warnings.includes(w)) warnings.push(w);
-        setSync((s) => ({
-          ...s,
-          phase: c.pending > 0 ? "collecting" : "done",
-          pending: c.pending,
-          completed: s.completed + c.completed,
-          failed: s.failed + c.failed,
-          reports: [...reports],
-          warnings: [...warnings],
-        }));
-        if (c.pending === 0) return;
-      }
-      setSync((s) => ({
-        ...s,
-        phase: "done",
-        warnings: [
-          ...s.warnings,
-          "Still collecting in the background — Amazon hasn't finished generating all reports. They'll be ingested automatically; re-open this panel later to confirm.",
-        ],
-      }));
+      await runAdsCollectLoop({
+        range: start.range,
+        jobsRequested: start.jobsRequested,
+        warnings: [...start.warnings],
+      });
     } catch (err) {
       setSync((s) => ({ ...s, phase: "error", error: err instanceof Error ? err.message : "Network error." }));
     }
@@ -1835,8 +2282,8 @@ function AmazonAdsConnectionPanel({
             </button>
           </div>
           <p className="mt-1 text-[11px] text-slate-400">
-            Amazon generates ad reports asynchronously and may take several minutes. You can leave this
-            panel — collection continues automatically in the background.
+            Amazon generates SP/SB/SD reports asynchronously (often 1–10 minutes). You can leave —
+            collection continues every 15 minutes in the background, and this panel resumes if you return.
           </p>
           {sync.phase === "collecting" ? (
             <div className="mt-3 space-y-1 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">
@@ -1845,10 +2292,21 @@ function AmazonAdsConnectionPanel({
                 <strong>Collecting reports from Amazon…</strong>
               </div>
               <div>
-                {sync.jobsRequested - sync.pending} of {sync.jobsRequested} reports ready
+                {Math.max(0, sync.jobsRequested - sync.pending)} of {sync.jobsRequested} reports ready
                 {sync.failed > 0 ? ` · ${sync.failed} failed` : ""}
                 {sync.range ? ` (${sync.range.from} → ${sync.range.to})` : ""}
               </div>
+              {sync.pollNote ? <div className="text-amber-800">{sync.pollNote}</div> : null}
+              {sync.jobStatuses.length > 0 ? (
+                <ul className="ml-4 list-disc space-y-0.5 font-mono text-[11px]">
+                  {sync.jobStatuses.map((j) => (
+                    <li key={j.id}>
+                      {j.country} {j.kind} {j.startDate}→{j.endDate}: {j.amazonStatus}
+                      {j.ageMinutes > 0 ? ` (${j.ageMinutes}m)` : ""}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
               {sync.reports.length > 0 ? (
                 <ul className="ml-4 list-disc space-y-0.5">
                   {sync.reports.map((r) => (
@@ -2102,7 +2560,15 @@ function TiktokConnectionPanel({ accountId }: { accountId: string }) {
         </div>
       </div>
       <p className="mt-2 text-xs text-slate-500">
-        Connect once; then pull orders for any period from Reports → TikTok → “Sync orders from TikTok”.
+        Partner Center scopes needed: Orders, Finance, Return &amp; Refund, and{" "}
+        <span className="font-medium text-slate-700">Shop authorised information</span>{" "}
+        (<span className="font-mono text-[11px]">seller.authorization.info</span>) so we can store{" "}
+        <span className="font-mono text-[11px]">shop_cipher</span>. After enabling a new scope,
+        Reconnect while logged into the seller’s main TikTok Shop account. Then open Reports →
+        Platform <span className="font-medium text-slate-700">TikTok</span> →{" "}
+        <span className="font-medium text-slate-700">Sync orders from TikTok</span>. Redirect URL must
+        be{" "}
+        <span className="font-mono text-[11px]">https://portal.aayat.co/api/tiktok/oauth/callback</span>.
       </p>
       {error ? <p className="mt-1 text-xs text-red-600">{error}</p> : null}
     </div>
