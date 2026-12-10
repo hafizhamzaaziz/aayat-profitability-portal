@@ -29,6 +29,7 @@ import {
 import { computeTiktokPnl, deriveTiktokTotals, computeTiktokPerSku } from "@/lib/reports/tiktok-pnl";
 import { AMAZON_METHODOLOGY_ID, TEMU_METHODOLOGY_ID, TIKTOK_METHODOLOGY_ID } from "@/lib/reports/methodology";
 import { computeExpenseTotals } from "@/lib/reports/expense-totals";
+import { replaceReportAds } from "@/lib/reports/replace-report-ads";
 import {
   computeExpenseOccurrencesForPeriod,
   type ExpenseLedgerRow,
@@ -568,11 +569,11 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
       .eq("account_id", accountId)
       .or("source.is.null,source.neq.sp_api");
 
-    if (filterStart) {
+    if (filterPreset !== "all" && filterStart) {
       query = query.gte("period_end", filterStart);
       countQuery = countQuery.gte("period_end", filterStart);
     }
-    if (filterEnd) {
+    if (filterPreset !== "all" && filterEnd) {
       query = query.lte("period_start", filterEnd);
       countQuery = countQuery.lte("period_start", filterEnd);
     }
@@ -1390,9 +1391,6 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
 
       // 7) If the caller supplied a fresh ads report, replace ad_meta + ad_spend.
       if (options.adOverride) {
-        // Amazon SKU-level rows.
-        await supabase.from("report_ad_meta").delete().eq("report_id", target.id);
-        await supabase.from("report_ad_spend").delete().eq("report_id", target.id);
         const matchedSkuSet = new Set(skuLines.map((l) => l.sku));
         let matchedCount = 0;
         let unmatchedCount = 0;
@@ -1427,28 +1425,25 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
             source_kind: "amazon_sku",
           });
         }
-        await supabase.from("report_ad_meta").insert({
-          report_id: target.id,
-          account_id: target.account_id,
-          source_filename: options.adOverride.sourceFilename,
-          total_spend_exvat: Number(options.adOverride.totalSpend.toFixed(2)),
-          blank_sku_spend: Number(options.adOverride.blankSkuSpend.toFixed(2)),
-          matched_sku_count: matchedCount,
-          unmatched_sku_count: unmatchedCount,
+        await replaceReportAds(supabase, {
+          reportId: target.id,
+          spendRows: adPayload,
+          meta: {
+            report_id: target.id,
+            account_id: target.account_id,
+            source_filename: options.adOverride.sourceFilename,
+            total_spend_exvat: Number(options.adOverride.totalSpend.toFixed(2)),
+            blank_sku_spend: Number(options.adOverride.blankSkuSpend.toFixed(2)),
+            matched_sku_count: matchedCount,
+            unmatched_sku_count: unmatchedCount,
+          },
         });
-        for (let i = 0; i < adPayload.length; i += CHUNK) {
-          const chunk = adPayload.slice(i, i + CHUNK);
-          const { error: insErr } = await supabase.from("report_ad_spend").insert(chunk);
-          if (insErr) throw insErr;
-        }
       }
 
       if (options.temuAdOverride) {
         // Temu Goods-level rows. Per-SKU allocation isn't persisted; it's
         // recomputed at render-time against the current sku_mappings.
         const adReport = options.temuAdOverride;
-        await supabase.from("report_ad_meta").delete().eq("report_id", target.id);
-        await supabase.from("report_ad_spend").delete().eq("report_id", target.id);
         let matchedCount = 0;
         let unmatchedCount = 0;
         const adPayload: Array<{
@@ -1487,20 +1482,19 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
             source_kind: "temu_goods",
           });
         }
-        await supabase.from("report_ad_meta").insert({
-          report_id: target.id,
-          account_id: target.account_id,
-          source_filename: adReport.sourceFilename,
-          total_spend_exvat: Number(adReport.totalSpend.toFixed(2)),
-          blank_sku_spend: Number(adReport.blankGoodsSpend.toFixed(2)),
-          matched_sku_count: matchedCount,
-          unmatched_sku_count: unmatchedCount,
+        await replaceReportAds(supabase, {
+          reportId: target.id,
+          spendRows: adPayload,
+          meta: {
+            report_id: target.id,
+            account_id: target.account_id,
+            source_filename: adReport.sourceFilename,
+            total_spend_exvat: Number(adReport.totalSpend.toFixed(2)),
+            blank_sku_spend: Number(adReport.blankGoodsSpend.toFixed(2)),
+            matched_sku_count: matchedCount,
+            unmatched_sku_count: unmatchedCount,
+          },
         });
-        for (let i = 0; i < adPayload.length; i += CHUNK) {
-          const chunk = adPayload.slice(i, i + CHUNK);
-          const { error: insErr } = await supabase.from("report_ad_spend").insert(chunk);
-          if (insErr) throw insErr;
-        }
       }
 
       if (isForeground) {
@@ -1694,7 +1688,7 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
     autoMigrationAttemptedRef.current = new Set();
     void loadReports(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accountId, filterStart, filterEnd]);
+  }, [accountId, filterStart, filterEnd, filterPreset]);
 
   useEffect(() => {
     if (loading) return;
@@ -2018,7 +2012,7 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
     }
   };
 
-  const missingForSelectedPeriod = Boolean(filterStart && filterEnd && reports.length === 0);
+  const missingForSelectedPeriod = filterPreset !== "all" && Boolean(filterStart && filterEnd && reports.length === 0);
 
   return (
     <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-4">
@@ -2055,9 +2049,11 @@ export default function SavedReportsPanel({ accountId, accountName, canEdit, cur
             value={filterPreset}
             from={filterStart}
             to={filterEnd}
+            showAll
             onPreset={(next) => {
               setFilterPreset(next);
-              if (next === "custom") return;
+              setPageOffset(0);
+              if (next === "custom" || next === "all") return;
               const resolved = resolvePeriod({ preset: next });
               setFilterStart(resolved.from);
               setFilterEnd(resolved.to);

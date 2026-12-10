@@ -2951,3 +2951,99 @@ create table if not exists public.pricing_manual_inputs (
   updated_at timestamptz not null default now(),
   unique (account_id, sku_mapping_id)
 );
+
+create or replace function public.apply_report_cogs_recalc(
+  p_report_id uuid,
+  p_total_cogs numeric,
+  p_cogs_snapshot jsonb,
+  p_sku_cogs jsonb
+) returns void
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_total_cogs numeric;
+  v_net numeric;
+  v_breakdown jsonb;
+  v_external numeric;
+  v_new_cogs numeric;
+  v_new_net numeric;
+  v_market numeric;
+  v_updated integer;
+  v_item jsonb;
+begin
+  select total_cogs, net_profit, breakdown
+    into v_total_cogs, v_net, v_breakdown
+  from public.reports
+  where id = p_report_id
+  for update;
+
+  if not found then
+    raise exception 'report % not found', p_report_id;
+  end if;
+
+  if v_breakdown ? 'perSkuRollup'
+     and (v_breakdown->'perSkuRollup') ? 'externalExpensesNet'
+     and jsonb_typeof(v_breakdown->'perSkuRollup'->'externalExpensesNet') = 'number'
+  then
+    v_external := (v_breakdown->'perSkuRollup'->>'externalExpensesNet')::numeric;
+  else
+    v_external := 0;
+  end if;
+
+  v_new_cogs := round(coalesce(p_total_cogs, 0), 2);
+  v_new_net := round(coalesce(v_net, 0) + coalesce(v_total_cogs, 0) + v_external - v_new_cogs - v_external, 2);
+  v_market := round(v_new_net + v_external, 2);
+
+  update public.reports
+  set
+    total_cogs = v_new_cogs,
+    net_profit = v_new_net,
+    cogs_snapshot = coalesce(p_cogs_snapshot, '[]'::jsonb),
+    breakdown = jsonb_set(
+      jsonb_set(
+        coalesce(v_breakdown, '{}'::jsonb),
+        '{pnl}',
+        coalesce(v_breakdown->'pnl', '{}'::jsonb) || jsonb_build_object(
+          'purchaseCost', v_new_cogs,
+          'netProfit', v_new_net
+        ),
+        true
+      ),
+      '{perSkuRollup}',
+      coalesce(v_breakdown->'perSkuRollup', '{}'::jsonb) || jsonb_build_object(
+        'marketplaceNetProfitSum', v_market,
+        'externalExpensesNet', round(v_external, 2)
+      ),
+      true
+    )
+  where id = p_report_id;
+
+  get diagnostics v_updated = row_count;
+  if v_updated = 0 then
+    raise exception 'not allowed to recalculate report %', p_report_id;
+  end if;
+
+  if p_sku_cogs is not null and jsonb_typeof(p_sku_cogs) = 'array' then
+    for v_item in select value from jsonb_array_elements(p_sku_cogs)
+    loop
+      update public.report_sku_breakdowns
+      set
+        net_profit = round(
+          net_profit - (
+            (-round((v_item->>'cogs')::numeric, 2)) - (-cogs)
+          ),
+          2
+        ),
+        cogs = round((v_item->>'cogs')::numeric, 2)
+      where report_id = p_report_id
+        and upper(sku) = upper(v_item->>'sku');
+    end loop;
+  end if;
+end;
+$$;
+
+revoke all on function public.apply_report_cogs_recalc(uuid, numeric, jsonb, jsonb) from public, anon;
+grant execute on function public.apply_report_cogs_recalc(uuid, numeric, jsonb, jsonb) to authenticated, service_role;
+

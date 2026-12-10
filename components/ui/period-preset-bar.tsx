@@ -9,10 +9,12 @@ type Props = {
   disabled?: boolean;
   onPreset: (preset: PeriodPreset) => void;
   onCustomChange: (from: string, to: string) => void;
+  /** Saved Reports only: a button after Custom that ignores the date window. */
+  showAll?: boolean;
 };
 
-export default function PeriodPresetBar({ value, from, to, disabled, onPreset, onCustomChange }: Props) {
-  const shown = UI_PERIOD_PRESETS.includes(value) ? value : "custom";
+export default function PeriodPresetBar({ value, from, to, disabled, onPreset, onCustomChange, showAll }: Props) {
+  const shown = value === "all" ? "all" : UI_PERIOD_PRESETS.includes(value) ? value : "custom";
 
   return (
     <div className="space-y-2">
@@ -31,12 +33,26 @@ export default function PeriodPresetBar({ value, from, to, disabled, onPreset, o
                   : "bg-slate-100 text-slate-700 hover:bg-slate-200"
               }`}
             >
-              {PERIOD_PRESET_LABELS[preset]}
-            </button>
-          );
+            {PERIOD_PRESET_LABELS[preset]}
+          </button>
+        );
         })}
+        {showAll ? (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => onPreset("all")}
+            className={`rounded-full px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+              shown === "all" ? "bg-[var(--md-primary)] text-white" : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+            }`}
+          >
+            All Reports
+          </button>
+        ) : null}
       </div>
-      {shown === "custom" ? (
+      {shown === "all" ? (
+        <p className="text-xs text-slate-500">Every saved report for this account.</p>
+      ) : shown === "custom" ? (
         <div className="flex flex-wrap items-end gap-2">
           <div>
             <label className="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">From</label>

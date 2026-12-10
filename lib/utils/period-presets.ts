@@ -10,6 +10,7 @@ export type PeriodPreset =
   | "months_ago_2"
   | "months_ago_3"
   | "custom"
+  | "all"
   | "today"
   | "yesterday"
   | "this_month_forecast";
@@ -67,6 +68,7 @@ export const PERIOD_PRESET_LABELS: Record<PeriodPreset, string> = {
   months_ago_2: "2 months ago",
   months_ago_3: "3 months ago",
   custom: "Custom",
+  all: "All Reports",
   today: "Today",
   yesterday: "Yesterday",
   this_month_forecast: "This month (forecast)",
@@ -88,6 +90,7 @@ export function parsePeriodPreset(value: string | null | undefined): PeriodPrese
     value === "months_ago_2" ||
     value === "months_ago_3" ||
     value === "custom" ||
+    value === "all" ||
     value === "today" ||
     value === "yesterday" ||
     value === "this_month_forecast"

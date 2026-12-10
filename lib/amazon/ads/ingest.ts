@@ -35,6 +35,7 @@ import {
 } from "@/lib/reports/amazon-pnl";
 import { computePerSku } from "@/lib/reports/per-sku";
 import { adReportFromRows } from "@/lib/reports/ad-report";
+import { replaceReportAds } from "@/lib/reports/replace-report-ads";
 import {
   computeExpenseOccurrencesForPeriod,
   type ExpenseLedgerRow,
@@ -203,11 +204,6 @@ async function replaceAdData(
   sourceFilename: string,
   matchedSkuSet: Set<string>
 ): Promise<{ matched: number; unmatched: number }> {
-  const { error: metaDelErr } = await supabase.from("report_ad_meta").delete().eq("report_id", reportId);
-  if (metaDelErr) throw metaDelErr;
-  const { error: spendDelErr } = await supabase.from("report_ad_spend").delete().eq("report_id", reportId);
-  if (spendDelErr) throw spendDelErr;
-
   let matched = 0;
   let unmatched = 0;
   const payload: Array<{
@@ -243,41 +239,19 @@ async function replaceAdData(
     });
   }
 
-  const { error: metaInsErr } = await supabase.from("report_ad_meta").insert({
-    report_id: reportId,
-    account_id: accountId,
-    source_filename: sourceFilename,
-    total_spend_exvat: Number(bucket.totalSpend.toFixed(2)),
-    blank_sku_spend: Number(bucket.blankSkuSpend.toFixed(2)),
-    matched_sku_count: matched,
-    unmatched_sku_count: unmatched,
+  await replaceReportAds(supabase, {
+    reportId,
+    spendRows: payload,
+    meta: {
+      report_id: reportId,
+      account_id: accountId,
+      source_filename: sourceFilename,
+      total_spend_exvat: Number(bucket.totalSpend.toFixed(2)),
+      blank_sku_spend: Number(bucket.blankSkuSpend.toFixed(2)),
+      matched_sku_count: matched,
+      unmatched_sku_count: unmatched,
+    },
   });
-  if (metaInsErr) throw metaInsErr;
-
-  for (let i = 0; i < payload.length; i += AD_INSERT_CHUNK) {
-    const chunk = payload.slice(i, i + AD_INSERT_CHUNK);
-    if (chunk.length) {
-      const { error } = await supabase.from("report_ad_spend").insert(chunk);
-      if (error) throw error;
-    }
-  }
-
-  // Guard against concurrent finalize races that re-inserted duplicates.
-  const { count: spendCount } = await supabase
-    .from("report_ad_spend")
-    .select("id", { count: "exact", head: true })
-    .eq("report_id", reportId);
-  if ((spendCount ?? 0) > payload.length) {
-    const { error: redoDel } = await supabase.from("report_ad_spend").delete().eq("report_id", reportId);
-    if (redoDel) throw redoDel;
-    for (let i = 0; i < payload.length; i += AD_INSERT_CHUNK) {
-      const chunk = payload.slice(i, i + AD_INSERT_CHUNK);
-      if (chunk.length) {
-        const { error } = await supabase.from("report_ad_spend").insert(chunk);
-        if (error) throw error;
-      }
-    }
-  }
 
   return { matched, unmatched };
 }

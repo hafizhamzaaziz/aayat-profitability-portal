@@ -8,7 +8,8 @@
     "clean": "rm -rf .next",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "tsx --test lib/reports/*.test.ts"
   },
   "dependencies": {
     "@react-pdf/renderer": "^4.3.2",
@@ -31,6 +32,7 @@
     "eslint": "^8.57.1",
     "eslint-config-next": "^14.2.35",
     "tailwindcss": "^4",
+    "tsx": "^4.20.6",
     "typescript": "^5"
   }
 }
