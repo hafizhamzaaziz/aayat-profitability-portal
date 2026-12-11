@@ -55,6 +55,8 @@ export type TemuCalcInput = {
   shipCost: number;
   fulfilment: number;
   landing: number;
+  /** Ads as a percent of estimated revenue, same shape as Amazon PPC. */
+  adsPct: number;
   dealPct: number;
 };
 
@@ -69,6 +71,8 @@ export type TemuLine = {
   shipCost: number;
   shipVat: number;
   fulfilment: number;
+  ads: number;
+  adsVat: number;
   actualVat: number;
   margin: number;
   roi: number | null;
@@ -161,7 +165,14 @@ export function temuPlatformPrice(basePrice: number) {
   return (Math.max(0, n(basePrice)) * (1 + VAT_RATE) + TEMU_SHIP_DEDUCT) / TEMU_KEEP;
 }
 
-function temuLine(input: { basePrice: number; customerShipping: number; shipCost: number; fulfilment: number; landing: number }): TemuLine {
+function temuLine(input: {
+  basePrice: number;
+  customerShipping: number;
+  shipCost: number;
+  fulfilment: number;
+  landing: number;
+  adsPct: number;
+}): TemuLine {
   const basePrice = n(input.basePrice);
   const customerShipping = Math.max(0, n(input.customerShipping));
   const sellingVat = (basePrice + customerShipping) * VAT_RATE;
@@ -172,8 +183,10 @@ function temuLine(input: { basePrice: number; customerShipping: number; shipCost
   const shipCost = Math.max(0, n(input.shipCost));
   const shipVat = shipCost * VAT_RATE;
   const fulfilment = Math.max(0, n(input.fulfilment));
-  const actualVat = sellingVat - buyingVat - shipVat;
-  const margin = exclVat - landing - shipCost - fulfilment;
+  const ads = estRev * (Math.max(0, n(input.adsPct)) / 100);
+  const adsVat = ads * VAT_RATE;
+  const actualVat = sellingVat - buyingVat - shipVat - adsVat;
+  const margin = exclVat - landing - shipCost - fulfilment - ads;
   const net = ratio(margin, estRev);
   return {
     basePrice,
@@ -186,6 +199,8 @@ function temuLine(input: { basePrice: number; customerShipping: number; shipCost
     shipCost,
     shipVat,
     fulfilment,
+    ads,
+    adsVat,
     actualVat,
     margin,
     roi: ratio(margin, landing),
@@ -202,6 +217,7 @@ export function calcTemu(input: TemuCalcInput): TemuCalc {
     shipCost: input.shipCost,
     fulfilment: input.fulfilment,
     landing: input.landing,
+    adsPct: input.adsPct,
   };
   return {
     listBasePrice: listBase,

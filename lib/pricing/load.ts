@@ -18,6 +18,7 @@ export type PricingInputs = {
   temuShipping: number | null;
   temuShipCost: number | null;
   temuFulfilment: number | null;
+  temuAdsPct: number | null;
   temuDealPct: number | null;
 };
 
@@ -64,6 +65,7 @@ const EMPTY_INPUTS: PricingInputs = {
   temuShipping: null,
   temuShipCost: null,
   temuFulfilment: null,
+  temuAdsPct: null,
   temuDealPct: null,
 };
 
@@ -108,6 +110,7 @@ type InputRow = {
   temu_shipping: number | null;
   temu_ship_cost: number | null;
   temu_fulfilment: number | null;
+  temu_ads_pct: number | null;
   temu_deal_pct: number | null;
 };
 
@@ -127,6 +130,7 @@ function toInputs(row: InputRow | undefined): PricingInputs {
     temuShipping: numOrNull(row.temu_shipping),
     temuShipCost: numOrNull(row.temu_ship_cost),
     temuFulfilment: numOrNull(row.temu_fulfilment),
+    temuAdsPct: numOrNull(row.temu_ads_pct),
     temuDealPct: numOrNull(row.temu_deal_pct),
   };
 }
@@ -170,7 +174,7 @@ export async function loadPricingWorkspace(db: SupabaseClient, accountId: string
       db
         .from("pricing_manual_inputs")
         .select(
-          "id, sku_mapping_id, product_name, manual_sku, sheet, landing_cost, selling_price, fba_fee, storage_ship, misc_cost, ppc_pct, deal_pct, channel_mode, temu_base_price, temu_platform_price, temu_shipping, temu_ship_cost, temu_fulfilment, temu_deal_pct"
+          "id, sku_mapping_id, product_name, manual_sku, sheet, landing_cost, selling_price, fba_fee, storage_ship, misc_cost, ppc_pct, deal_pct, channel_mode, temu_base_price, temu_platform_price, temu_shipping, temu_ship_cost, temu_fulfilment, temu_ads_pct, temu_deal_pct"
         )
         .eq("account_id", accountId)
         .order("sku_mapping_id", { ascending: true })

@@ -2946,6 +2946,7 @@ create table if not exists public.pricing_manual_inputs (
   temu_shipping numeric(12,4),
   temu_ship_cost numeric(12,4),
   temu_fulfilment numeric(12,4),
+  temu_ads_pct numeric(8,4),
   temu_deal_pct numeric(8,4),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),

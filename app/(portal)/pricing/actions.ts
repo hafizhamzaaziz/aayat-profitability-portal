@@ -20,6 +20,7 @@ export type PricingSaveInput = {
   temuShipping?: number | null;
   temuShipCost?: number | null;
   temuFulfilment?: number | null;
+  temuAdsPct?: number | null;
   temuDealPct?: number | null;
   landingCost?: number | null;
 };
@@ -57,6 +58,7 @@ function payloadFrom(input: PricingSaveInput) {
   if ("temuShipping" in input) row.temu_shipping = numOrNull(input.temuShipping);
   if ("temuShipCost" in input) row.temu_ship_cost = numOrNull(input.temuShipCost);
   if ("temuFulfilment" in input) row.temu_fulfilment = numOrNull(input.temuFulfilment);
+  if ("temuAdsPct" in input) row.temu_ads_pct = numOrNull(input.temuAdsPct);
   if ("temuDealPct" in input) row.temu_deal_pct = numOrNull(input.temuDealPct);
   if ("landingCost" in input) row.landing_cost = numOrNull(input.landingCost);
   return row;
@@ -117,6 +119,7 @@ export async function createManualPricingRow(
     temuShipping?: number | null;
     temuShipCost?: number | null;
     temuFulfilment?: number | null;
+    temuAdsPct?: number | null;
     temuDealPct?: number | null;
   }
 ): Promise<{ ok: true; id: string } | { ok: false; error: string }> {
@@ -143,6 +146,7 @@ export async function createManualPricingRow(
       temu_shipping: numOrNull(input.temuShipping),
       temu_ship_cost: numOrNull(input.temuShipCost),
       temu_fulfilment: numOrNull(input.temuFulfilment),
+      temu_ads_pct: numOrNull(input.temuAdsPct),
       temu_deal_pct: numOrNull(input.temuDealPct),
     })
     .select("id")
