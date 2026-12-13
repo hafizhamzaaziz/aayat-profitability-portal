@@ -1084,7 +1084,6 @@ export async function applyLandedCostToCogs(
         unitCost: landed,
         receivedOn: effectiveFrom,
       });
-      void productName;
       applied += 1;
     } catch (err) {
       return fail(err);
