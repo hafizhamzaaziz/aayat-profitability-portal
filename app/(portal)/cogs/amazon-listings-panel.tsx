@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isAmazonGeneratedReturnSku } from "@/lib/amazon/ignored-skus";
 import { createClient } from "@/lib/supabase/client";
 import { fetchAllRows } from "@/lib/supabase/fetch-all";
@@ -98,6 +98,11 @@ const todayIso = () => new Date().toISOString().slice(0, 10);
 function exVat(amount: number, includesVat: boolean, vatRatePct: number) {
   if (!includesVat || !(vatRatePct > 0)) return amount;
   return Math.round((amount / (1 + vatRatePct / 100)) * 100) / 100;
+}
+
+function incVat(amount: number, includesVat: boolean, vatRatePct: number) {
+  if (includesVat || !(vatRatePct > 0)) return amount;
+  return Math.round(amount * (1 + vatRatePct / 100) * 100) / 100;
 }
 
 export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: { accountId: string; canEdit: boolean; vatRatePct: number }) {
@@ -323,7 +328,7 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
           res = await fetch("/api/amazon/listings/sync", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ accountId }),
+            body: JSON.stringify({ accountId, marketplaceIds: ["A1F83G8C2ARO7P"], newSkusOnly: true }),
             signal: controller.signal,
           });
           text = await res.text();
@@ -682,7 +687,7 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
         </div>
         {canEdit ? (
           <button type="button" onClick={syncNow} disabled={syncing || !connected} className="rounded-lg bg-plum-700 px-3 py-2 text-sm font-semibold text-white hover:bg-plum-800 disabled:opacity-50" title={connected ? "" : "Connect Amazon SP-API first"}>
-            {syncing ? "Syncing… (can take a minute per marketplace)" : "Sync listings from Amazon"}
+            {syncing ? "Checking Amazon.co.uk for new products…" : "Check for new UK products"}
           </button>
         ) : null}
       </div>
@@ -752,6 +757,10 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
         ) : null}
         <span className="ml-auto text-xs text-slate-500">{filtered.length} of {rows.length}</span>
       </div>
+
+      {historySku ? (
+        <HistoryPanel sku={rows.find((row) => row.sku === historySku) || null} vatRatePct={vatRatePct} onClose={() => setHistorySku(null)} />
+      ) : null}
 
       {loading ? (
         <p className="mt-4 text-sm text-slate-500">Loading listings…</p>
@@ -828,9 +837,7 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
                         >
                           {fmtMoney(exVat(r.cost, r.costIncludesVat, vatRatePct))}
                         </button>
-                        <span className="block text-[10px] text-slate-400">
-                          {r.costIncludesVat ? `${fmtMoney(r.cost)} inc VAT` : "Stored ex VAT"}
-                        </span>
+                        <span className="block text-[10px] text-slate-400">{fmtMoney(incVat(r.cost, r.costIncludesVat, vatRatePct))} inc VAT</span>
                         {r.versions.filter((version, index, all) => all.findIndex((item) => item.effectiveFrom === version.effectiveFrom) === index).length > 1 || r.layers.some((layer) => layer.source === "purchase_order") ? (
                           <button type="button" className="text-[10px] font-semibold text-plum-700 hover:underline" onClick={() => setHistorySku(r.sku)}>
                             History
@@ -921,19 +928,20 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
           </table>
         </div>
       )}
-      {historySku ? (
-        <HistoryPanel sku={rows.find((row) => row.sku === historySku) || null} vatRatePct={vatRatePct} onClose={() => setHistorySku(null)} />
-      ) : null}
     </section>
   );
 }
 
 function HistoryPanel({ sku, vatRatePct, onClose }: { sku: SkuView | null; vatRatePct: number; onClose: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    ref.current?.scrollIntoView({ block: "nearest" });
+  }, [sku?.sku]);
   if (!sku) return null;
   const versions = sku.versions.filter((version, index, all) => all.findIndex((item) => item.effectiveFrom === version.effectiveFrom && item.unitCost === version.unitCost) === index);
   const layerLabel = (source: string) => (source === "purchase_order" ? "PO receipt" : source === "adjustment" ? "Adjustment" : "Already in stock");
   return (
-    <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+    <div ref={ref} className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
       <div className="mb-2 flex items-center justify-between">
         <p className="text-sm font-semibold text-slate-800">Cost history for {sku.sku}</p>
         <button type="button" className="rounded-lg bg-white px-2 py-1 text-xs font-semibold text-slate-700" onClick={onClose}>Close</button>

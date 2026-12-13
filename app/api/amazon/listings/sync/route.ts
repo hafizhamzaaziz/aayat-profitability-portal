@@ -21,9 +21,9 @@ export async function POST(request: NextRequest) {
   } = await userClient.auth.getUser();
   if (!user) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
 
-  let body: { accountId?: string; marketplaceIds?: string[] };
+  let body: { accountId?: string; marketplaceIds?: string[]; newSkusOnly?: boolean };
   try {
-    body = (await request.json()) as { accountId?: string; marketplaceIds?: string[] };
+    body = (await request.json()) as { accountId?: string; marketplaceIds?: string[]; newSkusOnly?: boolean };
   } catch {
     return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
   }
@@ -37,6 +37,7 @@ export async function POST(request: NextRequest) {
       supabase: createAdminClient(),
       accountId,
       marketplaceIds: Array.isArray(body.marketplaceIds) ? body.marketplaceIds.map(String) : undefined,
+      newSkusOnly: body.newSkusOnly === true,
       // One marketplace per request. Hobby hard-stops ~60s; leave headroom for
       // batched SKU mapping after the report downloads.
       maxMarketplaces: 1,

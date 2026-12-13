@@ -227,6 +227,8 @@ export async function syncAmazonListings(input: {
   budgetMs?: number;
   /** How many marketplaces to attempt in this call. The HTTP route uses 1 so it finishes inside the host limit. */
   maxMarketplaces?: number;
+  /** Keep listings already stored. Only insert seller SKUs that are not in the portal yet. */
+  newSkusOnly?: boolean;
 }): Promise<ListingsSyncResult> {
   const startedAt = Date.now();
   const budget = input.budgetMs ?? 200_000;
@@ -337,7 +339,7 @@ export async function syncAmazonListings(input: {
   const okMarketplaces = marketplaces.filter((m) => m.ok).map((m) => m.marketplaceId);
   const syncedAt = new Date().toISOString();
   if (okMarketplaces.length > 0) {
-    const rows = all
+    let rows = all
       .filter((r) => !isAmazonGeneratedReturnSku(r.sellerSku))
       .map((r) => ({
       account_id: accountId,
@@ -355,19 +357,35 @@ export async function syncAmazonListings(input: {
       image_url: r.imageUrl,
       synced_at: syncedAt,
     }));
+    if (input.newSkusOnly) {
+      const have = new Set<string>();
+      for (let from = 0; ; from += 1000) {
+        const { data: storedSkus, error: storedError } = await supabase
+          .from("amazon_listings")
+          .select("marketplace_id, seller_sku")
+          .eq("account_id", accountId)
+          .in("marketplace_id", okMarketplaces)
+          .range(from, from + 999);
+        if (storedError) throw new Error(`Could not read stored listings: ${storedError.message}`);
+        for (const row of storedSkus || []) have.add(`${row.marketplace_id}|${String(row.seller_sku).trim().toUpperCase()}`);
+        if (!storedSkus || storedSkus.length < 1000) break;
+      }
+      rows = rows.filter((row) => !have.has(`${row.marketplace_id}|${row.seller_sku.trim().toUpperCase()}`));
+    }
     for (let i = 0; i < rows.length; i += 500) {
       const { error } = await supabase.from("amazon_listings").upsert(rows.slice(i, i + 500), { onConflict: "account_id,marketplace_id,seller_sku" });
       if (error) throw new Error(`Could not store listings: ${error.message}`);
     }
-    // Listings that disappeared from a refreshed marketplace.
-    // Also drops any leftover AMZN.GR.* return SKUs that we no longer store.
-    const { error: delError } = await supabase
-      .from("amazon_listings")
-      .delete()
-      .eq("account_id", accountId)
-      .in("marketplace_id", okMarketplaces)
-      .lt("synced_at", syncedAt);
-    if (delError) warnings.push(`Could not prune removed listings: ${delError.message}`);
+    // A new-product check must not delete listings that were already on the portal.
+    if (!input.newSkusOnly) {
+      const { error: delError } = await supabase
+        .from("amazon_listings")
+        .delete()
+        .eq("account_id", accountId)
+        .in("marketplace_id", okMarketplaces)
+        .lt("synced_at", syncedAt);
+      if (delError) warnings.push(`Could not prune removed listings: ${delError.message}`);
+    }
   }
 
   // ---- Ensure every SKU has a mapping (never invents a cost) ----
@@ -437,7 +455,7 @@ export async function syncAmazonListings(input: {
     for (const [key, listing] of bySku) {
       const existing = mappingBySku.get(key);
       if (existing) {
-        if (!canPatch) continue;
+        if (input.newSkusOnly || !canPatch) continue;
         const patch: Record<string, unknown> = {};
         // Keep amazon_sku casing identical to Seller Central (lookups are case-insensitive).
         if (listing.sellerSku && listing.sellerSku !== existing.amazon_sku) {
