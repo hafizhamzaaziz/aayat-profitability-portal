@@ -105,6 +105,24 @@ function incVat(amount: number, includesVat: boolean, vatRatePct: number) {
   return Math.round(amount * (1 + vatRatePct / 100) * 100) / 100;
 }
 
+function saleOrder(a: { source: string; receivedOn: string }, b: { source: string; receivedOn: string }) {
+  const rank = (source: string) => (source === "purchase_order" ? 1 : 0);
+  return rank(a.source) - rank(b.source) || a.receivedOn.localeCompare(b.receivedOn);
+}
+
+/** Cost of the units that sell next. PO receipts are ex VAT. Older stock uses the catalogue VAT flag when the amount still matches it. */
+function currentStockCost(row: SkuView, vatRatePct: number) {
+  const layer = row.layers.filter((item) => item.qtyRemaining > 0).slice().sort(saleOrder)[0];
+  if (!layer) {
+    if (row.cost == null) return null;
+    const ex = exVat(row.cost, row.costIncludesVat, vatRatePct);
+    return { ex, inc: incVat(row.cost, row.costIncludesVat, vatRatePct), from: row.effectiveFrom, units: null as number | null, source: null as string | null };
+  }
+  const matchesGrossCatalogue = layer.source !== "purchase_order" && row.costIncludesVat && row.cost != null && Math.abs(layer.unitCost - row.cost) < 0.005;
+  const ex = matchesGrossCatalogue ? exVat(layer.unitCost, true, vatRatePct) : layer.unitCost;
+  return { ex, inc: incVat(ex, false, vatRatePct), from: layer.receivedOn, units: layer.qtyRemaining, source: layer.source };
+}
+
 export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: { accountId: string; canEdit: boolean; vatRatePct: number }) {
   const [rows, setRows] = useState<SkuView[]>([]);
   const [syncedAt, setSyncedAt] = useState<string | null>(null);
@@ -444,7 +462,8 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
   }, [editing, shipEdit, handleEdit]);
 
   const saveCost = async (row: SkuView, opts?: { skipReload?: boolean }) => {
-    const raw = editing[row.sku] ?? (row.cost != null ? exVat(row.cost, row.costIncludesVat, vatRatePct).toFixed(2) : "");
+    const shown = currentStockCost(row, vatRatePct);
+    const raw = editing[row.sku] ?? (shown ? shown.ex.toFixed(2) : "");
     const value = Number(raw);
     if (!raw || !Number.isFinite(value) || value < 0) {
       throw new Error(`Enter a unit cost for ${row.sku} before saving shipping or handling.`);
@@ -457,16 +476,29 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
     setSaving(row.sku);
     setError(null);
     try {
-      await applyCogsVersion(createClient(), accountId, {
-        productName: row.productName || row.title || row.sku,
-        sku: row.sku,
-        unitCost: value,
-        includesVat: false, // the figure in the box is already ex VAT
-        shippingCost,
-        handlingCost,
-        effectiveFrom,
-        mappingId: row.mappingId,
-      });
+      const supabase = createClient();
+      if (shown?.source === "purchase_order" && shown.from) {
+        const { error: layerError } = await supabase
+          .from("cogs_layers")
+          .update({ unit_cost: value })
+          .eq("account_id", accountId)
+          .eq("sku", row.sku)
+          .eq("source", "purchase_order")
+          .eq("received_on", shown.from);
+        if (layerError) throw layerError;
+      } else {
+        await applyCogsVersion(supabase, accountId, {
+          productName: row.productName || row.title || row.sku,
+          sku: row.sku,
+          unitCost: value,
+          includesVat: false, // the figure in the box is already ex VAT
+          shippingCost,
+          handlingCost,
+          effectiveFrom,
+          mappingId: row.mappingId,
+        });
+        await supabase.from("cogs_layers").update({ unit_cost: value }).eq("account_id", accountId).eq("sku", row.sku).eq("source", "opening");
+      }
       setEditing((e) => {
         const n = { ...e };
         delete n[row.sku];
@@ -798,7 +830,7 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
                   <td className="px-3 py-2"><span className={`text-xs font-medium ${r.status === "Active" ? "text-emerald-700" : "text-slate-500"}`}>{r.status}</span></td>
                   <td className="px-3 py-2 text-right">{fmtMoney(r.price)}{r.priceMarketplace && r.priceMarketplace !== HOME ? <span className="block text-[10px] text-slate-400">{marketLabel(r.priceMarketplace)}</span> : null}</td>
                   <td className="px-3 py-2">
-                    {editing[r.sku] != null || (canEdit && r.cost == null) ? (
+                    {editing[r.sku] != null || (canEdit && r.cost == null && r.layers.length === 0) ? (
                       <input
                         type="date"
                         value={dates[r.sku] || r.effectiveFrom || todayIso()}
@@ -806,44 +838,41 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
                         className="rounded-md border border-slate-300 px-1 py-1 text-xs"
                       />
                     ) : (
-                      <button
-                        type="button"
-                        className="text-xs text-slate-600 hover:underline disabled:no-underline"
-                        disabled={!canEdit}
-                        onClick={() => {
-                          setEditing({ ...editing, [r.sku]: exVat(r.cost!, r.costIncludesVat, vatRatePct).toFixed(2) });
-                          setDates((d) => ({ ...d, [r.sku]: d[r.sku] || r.effectiveFrom || todayIso() }));
-                        }}
-                      >
-                        {r.effectiveFrom || "—"}
-                      </button>
+                      <span className="text-xs text-slate-600">{currentStockCost(r, vatRatePct)?.from || r.effectiveFrom || "—"}</span>
                     )}
                   </td>
                   <td className="px-3 py-2 text-right">
-                    {r.cost != null && editing[r.sku] == null ? (
-                      <div className="text-right">
-                        <button
-                          type="button"
-                          className="font-medium text-slate-900 hover:underline"
-                          disabled={!canEdit}
-                          title={r.costIncludesVat ? `Stored as ${fmtMoney(r.cost)} including VAT. Shown ex VAT at ${vatRatePct}%. Saving keeps the ex-VAT figure.` : "Change cost"}
-                          onClick={() => {
-                            setEditing({ ...editing, [r.sku]: exVat(r.cost!, r.costIncludesVat, vatRatePct).toFixed(2) });
-                            setDates((d) => ({ ...d, [r.sku]: d[r.sku] || r.effectiveFrom || todayIso() }));
-                          }}
-                        >
-                          {fmtMoney(exVat(r.cost, r.costIncludesVat, vatRatePct))}
-                        </button>
-                        <span className="block text-[10px] text-slate-400">{fmtMoney(incVat(r.cost, r.costIncludesVat, vatRatePct))} inc VAT</span>
-                        {r.versions.filter((version, index, all) => all.findIndex((item) => item.effectiveFrom === version.effectiveFrom) === index).length > 1 || r.layers.some((layer) => layer.source === "purchase_order") ? (
-                          <button type="button" className="text-[10px] font-semibold text-plum-700 hover:underline" onClick={() => setHistorySku((current) => current === r.sku ? null : r.sku)}>
-                            {historySku === r.sku ? "Hide" : "History"}
-                          </button>
-                        ) : (
-                          <span className="block text-[10px] text-slate-400">No earlier price</span>
-                        )}
-                      </div>
-                    ) : canEdit ? (
+                    {(() => {
+                      const shown = currentStockCost(r, vatRatePct);
+                      if (shown && editing[r.sku] == null) {
+                        return (
+                          <div className="text-right">
+                            <button
+                              type="button"
+                              className="font-medium text-slate-900 hover:underline"
+                              disabled={!canEdit}
+                              title={shown.units != null ? "Cost of the units that sell next. Edit it to change that layer." : "Change cost"}
+                              onClick={() => {
+                                setEditing({ ...editing, [r.sku]: shown.ex.toFixed(2) });
+                                setDates((d) => ({ ...d, [r.sku]: d[r.sku] || r.effectiveFrom || todayIso() }));
+                              }}
+                            >
+                              {fmtMoney(shown.ex)}
+                            </button>
+                            <span className="block text-[10px] text-slate-400">{fmtMoney(shown.inc)} inc VAT</span>
+                            {shown.units != null ? <span className="block text-[10px] text-slate-400">{shown.units.toLocaleString("en-GB")} left at this cost</span> : null}
+                            {r.versions.filter((version, index, all) => all.findIndex((item) => item.effectiveFrom === version.effectiveFrom) === index).length > 1 || r.layers.some((layer) => layer.source === "purchase_order") ? (
+                              <button type="button" className="text-[10px] font-semibold text-plum-700 hover:underline" onClick={() => setHistorySku((current) => current === r.sku ? null : r.sku)}>
+                                {historySku === r.sku ? "Hide" : "History"}
+                              </button>
+                            ) : (
+                              <span className="block text-[10px] text-slate-400">No earlier price</span>
+                            )}
+                          </div>
+                        );
+                      }
+                      if (canEdit) {
+                        return (
                       <span className="inline-flex items-center gap-1">
                         <input
                           value={editing[r.sku] ?? ""}
@@ -855,9 +884,10 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
                         />
                         <button type="button" onClick={() => void saveCost(r)} disabled={saving === r.sku || !editing[r.sku]} className="rounded-md bg-slate-900 px-2 py-1 text-xs font-semibold text-white disabled:opacity-40">{saving === r.sku ? "…" : "Save"}</button>
                       </span>
-                    ) : (
-                      <span className="text-xs font-medium text-amber-700">cost missing</span>
-                    )}
+                        );
+                      }
+                      return <span className="text-xs font-medium text-amber-700">cost missing</span>;
+                    })()}
                   </td>
                   <td className="px-3 py-2 text-right">
                     {r.channel === "fba" ? (
