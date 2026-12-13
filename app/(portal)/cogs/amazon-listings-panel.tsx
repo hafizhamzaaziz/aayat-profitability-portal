@@ -55,6 +55,8 @@ type SkuView = {
   shipping: number;
   handling: number;
   effectiveFrom: string | null;
+  versions: Array<{ effectiveFrom: string; unitCost: number; includesVat: boolean }>;
+  layers: Array<{ receivedOn: string; unitCost: number; qtyRemaining: number; source: string }>;
 };
 
 const MARKET_LABEL: Record<string, string> = {
@@ -123,15 +125,13 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
   const [uploadText, setUploadText] = useState("");
   const [uploading, setUploading] = useState(false);
   const [historySku, setHistorySku] = useState<string | null>(null);
-  const [historyRows, setHistoryRows] = useState<Array<{ effective_from: string; unit_cost: number; includes_vat: boolean; created_at: string }>>([]);
-  const [historyLoading, setHistoryLoading] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const supabase = createClient();
-      const [listingsRes, mappingsRes, cogsRes, linksRes, credRes] = await Promise.all([
+      const [listingsRes, mappingsRes, cogsRes, linksRes, credRes, historyRes, layerRes] = await Promise.all([
         fetchAllRows<ListingRow>((from, to) =>
           supabase
             .from("amazon_listings")
@@ -167,11 +167,19 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
             .range(from, to)
         ),
         supabase.from("account_amazon_credentials").select("listings_synced_at, listings_sync_error, refresh_token_encrypted").eq("account_id", accountId).eq("provider", "sp-api").maybeSingle(),
+        fetchAllRows<{ sku: string; effective_from: string; unit_cost: number; includes_vat: boolean }>((from, to) =>
+          supabase.from("cogs_history").select("sku, effective_from, unit_cost, includes_vat").eq("account_id", accountId).order("effective_from", { ascending: true }).range(from, to)
+        ),
+        fetchAllRows<{ sku: string; received_on: string; unit_cost: number; qty_remaining: number; source: string }>((from, to) =>
+          supabase.from("cogs_layers").select("sku, received_on, unit_cost, qty_remaining, source").eq("account_id", accountId).gt("qty_remaining", 0).order("received_on", { ascending: true }).range(from, to)
+        ),
       ]);
       if (listingsRes.error) throw listingsRes.error;
       if (mappingsRes.error) throw mappingsRes.error;
       if (cogsRes.error) throw cogsRes.error;
       if (linksRes.error) throw linksRes.error;
+      if (historyRes.error) throw historyRes.error;
+      if (layerRes.error) throw layerRes.error;
       setLinks(linksRes.data || []);
 
       const cred = credRes.data as { listings_synced_at?: string | null; listings_sync_error?: string | null; refresh_token_encrypted?: string | null } | null;
@@ -197,6 +205,29 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
         const key = String(c.sku).trim().toUpperCase();
         if (newer(c, costBySku.get(key))) costBySku.set(key, c);
         if (c.sku_mapping_id && newer(c, costByMapping.get(c.sku_mapping_id))) costByMapping.set(c.sku_mapping_id, c);
+      }
+
+      const versionsBySku = new Map<string, SkuView["versions"]>();
+      for (const row of historyRes.data || []) {
+        const key = String(row.sku).trim().toUpperCase();
+        const list = versionsBySku.get(key) || [];
+        const effectiveFrom = String(row.effective_from).slice(0, 10);
+        if (!list.some((item) => item.effectiveFrom === effectiveFrom && item.unitCost === Number(row.unit_cost))) {
+          list.push({ effectiveFrom, unitCost: Number(row.unit_cost), includesVat: !!row.includes_vat });
+        }
+        versionsBySku.set(key, list);
+      }
+      const layersBySku = new Map<string, SkuView["layers"]>();
+      for (const row of layerRes.data || []) {
+        const key = String(row.sku).trim().toUpperCase();
+        const list = layersBySku.get(key) || [];
+        list.push({
+          receivedOn: String(row.received_on).slice(0, 10),
+          unitCost: Number(row.unit_cost),
+          qtyRemaining: Number(row.qty_remaining),
+          source: row.source,
+        });
+        layersBySku.set(key, list);
       }
 
       const grouped = new Map<string, ListingRow[]>();
@@ -229,6 +260,8 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
           shipping: Number(cost?.shipping_cost || 0),
           handling: Number(cost?.handling_cost || 0),
           effectiveFrom: cost?.effective_from ? String(cost.effective_from).slice(0, 10) : null,
+          versions: versionsBySku.get(key) || [],
+          layers: layersBySku.get(key) || [],
         });
       }
       views.sort((a, b) => (a.status === b.status ? a.sku.localeCompare(b.sku) : a.status === "Active" ? -1 : b.status === "Active" ? 1 : a.sku.localeCompare(b.sku)));
@@ -795,33 +828,16 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
                         >
                           {fmtMoney(exVat(r.cost, r.costIncludesVat, vatRatePct))}
                         </button>
-                        {r.costIncludesVat ? <span className="block text-[10px] text-slate-400">{fmtMoney(r.cost)} inc VAT</span> : null}
-                        <button
-                          type="button"
-                          className="text-[10px] font-semibold text-plum-700 hover:underline"
-                          onClick={() => {
-                            void (async () => {
-                              setHistorySku(r.sku);
-                              setHistoryLoading(true);
-                              setHistoryRows([]);
-                              const supabase = createClient();
-                              const { data, error: historyError } = await supabase
-                                .from("cogs_history")
-                                .select("effective_from, unit_cost, includes_vat, created_at")
-                                .eq("account_id", accountId)
-                                .ilike("sku", r.sku)
-                                .order("effective_from", { ascending: false });
-                              setHistoryLoading(false);
-                              if (historyError) {
-                                setError(historyError.message);
-                                return;
-                              }
-                              setHistoryRows((data || []) as Array<{ effective_from: string; unit_cost: number; includes_vat: boolean; created_at: string }>);
-                            })();
-                          }}
-                        >
-                          History
-                        </button>
+                        <span className="block text-[10px] text-slate-400">
+                          {r.costIncludesVat ? `${fmtMoney(r.cost)} inc VAT` : "Stored ex VAT"}
+                        </span>
+                        {r.versions.filter((version, index, all) => all.findIndex((item) => item.effectiveFrom === version.effectiveFrom) === index).length > 1 || r.layers.some((layer) => layer.source === "purchase_order") ? (
+                          <button type="button" className="text-[10px] font-semibold text-plum-700 hover:underline" onClick={() => setHistorySku(r.sku)}>
+                            History
+                          </button>
+                        ) : (
+                          <span className="block text-[10px] text-slate-400">No earlier price</span>
+                        )}
                       </div>
                     ) : canEdit ? (
                       <span className="inline-flex items-center gap-1">
@@ -906,36 +922,70 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
         </div>
       )}
       {historySku ? (
-        <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
-          <div className="mb-2 flex items-center justify-between">
-            <p className="text-sm font-semibold text-slate-800">COGS history for {historySku}</p>
-            <button type="button" className="rounded-lg bg-white px-2 py-1 text-xs font-semibold text-slate-700" onClick={() => { setHistorySku(null); setHistoryRows([]); }}>Close</button>
-          </div>
-          {historyLoading ? <p className="text-sm text-slate-500">Loading history…</p> : historyRows.length === 0 ? <p className="text-sm text-slate-500">No history stored for this SKU.</p> : (
-            <table className="min-w-full text-sm">
-              <thead>
-                <tr className="text-left text-xs uppercase tracking-wide text-slate-500">
-                  <th className="px-2 py-1">Effective from</th>
-                  <th className="px-2 py-1 text-right">Cost (ex VAT)</th>
-                  <th className="px-2 py-1 text-right">Stored</th>
-                  <th className="px-2 py-1">Recorded</th>
-                </tr>
-              </thead>
-              <tbody>
-                {historyRows.map((row) => (
-                  <tr key={`${row.effective_from}-${row.created_at}`} className="border-t border-slate-200">
-                    <td className="px-2 py-1">{row.effective_from}</td>
-                    <td className="px-2 py-1 text-right">{fmtMoney(exVat(Number(row.unit_cost), row.includes_vat, vatRatePct))}</td>
-                    <td className="px-2 py-1 text-right">{fmtMoney(Number(row.unit_cost))}{row.includes_vat ? " inc VAT" : ""}</td>
-                    <td className="px-2 py-1 text-slate-500">{new Date(row.created_at).toLocaleString("en-GB")}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </div>
+        <HistoryPanel sku={rows.find((row) => row.sku === historySku) || null} vatRatePct={vatRatePct} onClose={() => setHistorySku(null)} />
       ) : null}
     </section>
+  );
+}
+
+function HistoryPanel({ sku, vatRatePct, onClose }: { sku: SkuView | null; vatRatePct: number; onClose: () => void }) {
+  if (!sku) return null;
+  const versions = sku.versions.filter((version, index, all) => all.findIndex((item) => item.effectiveFrom === version.effectiveFrom && item.unitCost === version.unitCost) === index);
+  const layerLabel = (source: string) => (source === "purchase_order" ? "PO receipt" : source === "adjustment" ? "Adjustment" : "Already in stock");
+  return (
+    <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+      <div className="mb-2 flex items-center justify-between">
+        <p className="text-sm font-semibold text-slate-800">Cost history for {sku.sku}</p>
+        <button type="button" className="rounded-lg bg-white px-2 py-1 text-xs font-semibold text-slate-700" onClick={onClose}>Close</button>
+      </div>
+      {versions.length > 1 ? (
+        <table className="mb-3 min-w-full text-sm">
+          <thead>
+            <tr className="text-left text-xs uppercase tracking-wide text-slate-500">
+              <th className="px-2 py-1">Effective from</th>
+              <th className="px-2 py-1 text-right">Cost (ex VAT)</th>
+              <th className="px-2 py-1 text-right">Stored</th>
+            </tr>
+          </thead>
+          <tbody>
+            {versions.map((version) => (
+              <tr key={`${version.effectiveFrom}-${version.unitCost}`} className="border-t border-slate-200">
+                <td className="px-2 py-1">{version.effectiveFrom}</td>
+                <td className="px-2 py-1 text-right">{fmtMoney(exVat(version.unitCost, version.includesVat, vatRatePct))}</td>
+                <td className="px-2 py-1 text-right">{fmtMoney(version.unitCost)}{version.includesVat ? " inc VAT" : " ex VAT"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p className="text-sm text-slate-500">No earlier price version is stored. The figure on the row is the catalogue cost.</p>
+      )}
+      {sku.layers.length > 0 ? (
+        <>
+          <p className="mb-1 mt-3 text-xs font-semibold uppercase tracking-wide text-slate-500">Stock still on hand</p>
+          <table className="min-w-full text-sm">
+            <thead>
+              <tr className="text-left text-xs uppercase tracking-wide text-slate-500">
+                <th className="px-2 py-1">Received</th>
+                <th className="px-2 py-1">Layer</th>
+                <th className="px-2 py-1 text-right">Units left</th>
+                <th className="px-2 py-1 text-right">Unit cost</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sku.layers.map((layer) => (
+                <tr key={`${layer.source}-${layer.receivedOn}-${layer.unitCost}`} className="border-t border-slate-200">
+                  <td className="px-2 py-1">{layer.receivedOn}</td>
+                  <td className="px-2 py-1">{layerLabel(layer.source)}</td>
+                  <td className="px-2 py-1 text-right">{layer.qtyRemaining.toLocaleString("en-GB")}</td>
+                  <td className="px-2 py-1 text-right">{fmtMoney(layer.unitCost)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      ) : null}
+    </div>
   );
 }
 
