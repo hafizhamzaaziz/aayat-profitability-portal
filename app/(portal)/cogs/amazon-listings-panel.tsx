@@ -978,11 +978,17 @@ function HistoryPanel({ sku, vatRatePct, onClose }: { sku: SkuView | null; vatRa
                 <th className="px-2 py-1">Received</th>
                 <th className="px-2 py-1">Layer</th>
                 <th className="px-2 py-1 text-right">Units left</th>
-                <th className="px-2 py-1 text-right">Unit cost</th>
+                <th className="px-2 py-1 text-right">Unit cost (ex VAT)</th>
               </tr>
             </thead>
             <tbody>
-              {sku.layers.map((layer) => (
+              {sku.layers
+                .slice()
+                .sort((a, b) => {
+                  const rank = (source: string) => (source === "purchase_order" ? 1 : 0);
+                  return rank(a.source) - rank(b.source) || a.receivedOn.localeCompare(b.receivedOn);
+                })
+                .map((layer) => (
                 <tr key={`${layer.source}-${layer.receivedOn}-${layer.unitCost}`} className="border-t border-slate-200">
                   <td className="px-2 py-1">{layer.receivedOn}</td>
                   <td className="px-2 py-1">{layerLabel(layer.source)}</td>

@@ -61,7 +61,10 @@ export async function syncCostLayers(db: SupabaseClient, accountId: string, poin
   const valueByMapping = new Map<string, number>();
   for (const point of wanted) {
     const key = point.sku.trim().toLowerCase();
-    const layers = (bySku.get(key) || []).slice().sort((a, b) => a.received_on.localeCompare(b.received_on) || a.id.localeCompare(b.id));
+    const layers = (bySku.get(key) || []).slice().sort((a, b) => {
+      const rank = (source: string) => (source === "purchase_order" ? 1 : 0);
+      return rank(a.source) - rank(b.source) || a.received_on.localeCompare(b.received_on) || a.id.localeCompare(b.id);
+    });
     let remaining = layers.reduce((sum, layer) => sum + Number(layer.qty_remaining), 0);
     const physical = Math.round(point.physical);
 
