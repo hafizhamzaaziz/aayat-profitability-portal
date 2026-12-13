@@ -146,7 +146,11 @@ export class SpApiClient {
 
       // Rate-limited — back off with jitter.
       if (res.status === 429 && attempt < maxRetries) {
-        const backoffMs = 500 * Math.pow(2, attempt) + Math.random() * 250;
+        const retryAfter = Number(res.headers.get("retry-after"));
+        const backoffMs =
+          Number.isFinite(retryAfter) && retryAfter > 0
+            ? Math.min(retryAfter * 1000, 25000)
+            : Math.min(20000, 1500 * Math.pow(2, attempt));
         await new Promise((r) => setTimeout(r, backoffMs));
         attempt++;
         continue;
@@ -458,7 +462,7 @@ export class SpApiClient {
     url: string;
     compressionAlgorithm?: "GZIP";
   }> {
-    return this.request(`/reports/2021-06-30/documents/${encodeURIComponent(reportDocumentId)}`);
+    return this.request(`/reports/2021-06-30/documents/${encodeURIComponent(reportDocumentId)}`, { maxRetries: 6 });
   }
 
   async listFinancialEvents(params: {

@@ -401,7 +401,7 @@ function ApplyCogsButton({ onApply, disabled, applied }: { onApply: (effectiveFr
       </button>
       {open ? (
         <Modal title="Apply landed cost to COGS" onClose={() => setOpen(false)} dirty>
-          <p className="text-sm text-slate-600">A new COGS version will be recorded for every SKU on this order, effective from the date below. Reports from that date onward will be recalculated.</p>
+          <p className="text-sm text-slate-600">This adds a cost layer for the units received on this order. Stock you already held keeps its current cost. Saved reports are not rewritten.</p>
           <Field label="Effective from" className="mt-3">
             <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={input} />
           </Field>

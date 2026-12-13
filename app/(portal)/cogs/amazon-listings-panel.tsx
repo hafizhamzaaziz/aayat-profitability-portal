@@ -122,6 +122,9 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
   const [uploadPlatform, setUploadPlatform] = useState<"temu" | "tiktok">("temu");
   const [uploadText, setUploadText] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [historySku, setHistorySku] = useState<string | null>(null);
+  const [historyRows, setHistoryRows] = useState<Array<{ effective_from: string; unit_cost: number; includes_vat: boolean; created_at: string }>>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -779,18 +782,47 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
                   </td>
                   <td className="px-3 py-2 text-right">
                     {r.cost != null && editing[r.sku] == null ? (
-                      <button
-                        type="button"
-                        className="font-medium text-slate-900 hover:underline"
-                        disabled={!canEdit}
-                        title={r.costIncludesVat ? `Stored as ${fmtMoney(r.cost)} including VAT. Shown ex VAT at ${vatRatePct}%. Saving keeps the ex-VAT figure.` : "Change cost"}
-                        onClick={() => {
-                          setEditing({ ...editing, [r.sku]: exVat(r.cost!, r.costIncludesVat, vatRatePct).toFixed(2) });
-                          setDates((d) => ({ ...d, [r.sku]: d[r.sku] || r.effectiveFrom || todayIso() }));
-                        }}
-                      >
-                        {fmtMoney(exVat(r.cost, r.costIncludesVat, vatRatePct))}
-                      </button>
+                      <div className="text-right">
+                        <button
+                          type="button"
+                          className="font-medium text-slate-900 hover:underline"
+                          disabled={!canEdit}
+                          title={r.costIncludesVat ? `Stored as ${fmtMoney(r.cost)} including VAT. Shown ex VAT at ${vatRatePct}%. Saving keeps the ex-VAT figure.` : "Change cost"}
+                          onClick={() => {
+                            setEditing({ ...editing, [r.sku]: exVat(r.cost!, r.costIncludesVat, vatRatePct).toFixed(2) });
+                            setDates((d) => ({ ...d, [r.sku]: d[r.sku] || r.effectiveFrom || todayIso() }));
+                          }}
+                        >
+                          {fmtMoney(exVat(r.cost, r.costIncludesVat, vatRatePct))}
+                        </button>
+                        {r.costIncludesVat ? <span className="block text-[10px] text-slate-400">{fmtMoney(r.cost)} inc VAT</span> : null}
+                        <button
+                          type="button"
+                          className="text-[10px] font-semibold text-plum-700 hover:underline"
+                          onClick={() => {
+                            void (async () => {
+                              setHistorySku(r.sku);
+                              setHistoryLoading(true);
+                              setHistoryRows([]);
+                              const supabase = createClient();
+                              const { data, error: historyError } = await supabase
+                                .from("cogs_history")
+                                .select("effective_from, unit_cost, includes_vat, created_at")
+                                .eq("account_id", accountId)
+                                .ilike("sku", r.sku)
+                                .order("effective_from", { ascending: false });
+                              setHistoryLoading(false);
+                              if (historyError) {
+                                setError(historyError.message);
+                                return;
+                              }
+                              setHistoryRows((data || []) as Array<{ effective_from: string; unit_cost: number; includes_vat: boolean; created_at: string }>);
+                            })();
+                          }}
+                        >
+                          History
+                        </button>
+                      </div>
                     ) : canEdit ? (
                       <span className="inline-flex items-center gap-1">
                         <input
@@ -873,6 +905,36 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
           </table>
         </div>
       )}
+      {historySku ? (
+        <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+          <div className="mb-2 flex items-center justify-between">
+            <p className="text-sm font-semibold text-slate-800">COGS history for {historySku}</p>
+            <button type="button" className="rounded-lg bg-white px-2 py-1 text-xs font-semibold text-slate-700" onClick={() => { setHistorySku(null); setHistoryRows([]); }}>Close</button>
+          </div>
+          {historyLoading ? <p className="text-sm text-slate-500">Loading history…</p> : historyRows.length === 0 ? <p className="text-sm text-slate-500">No history stored for this SKU.</p> : (
+            <table className="min-w-full text-sm">
+              <thead>
+                <tr className="text-left text-xs uppercase tracking-wide text-slate-500">
+                  <th className="px-2 py-1">Effective from</th>
+                  <th className="px-2 py-1 text-right">Cost (ex VAT)</th>
+                  <th className="px-2 py-1 text-right">Stored</th>
+                  <th className="px-2 py-1">Recorded</th>
+                </tr>
+              </thead>
+              <tbody>
+                {historyRows.map((row) => (
+                  <tr key={`${row.effective_from}-${row.created_at}`} className="border-t border-slate-200">
+                    <td className="px-2 py-1">{row.effective_from}</td>
+                    <td className="px-2 py-1 text-right">{fmtMoney(exVat(Number(row.unit_cost), row.includes_vat, vatRatePct))}</td>
+                    <td className="px-2 py-1 text-right">{fmtMoney(Number(row.unit_cost))}{row.includes_vat ? " inc VAT" : ""}</td>
+                    <td className="px-2 py-1 text-slate-500">{new Date(row.created_at).toLocaleString("en-GB")}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      ) : null}
     </section>
   );
 }

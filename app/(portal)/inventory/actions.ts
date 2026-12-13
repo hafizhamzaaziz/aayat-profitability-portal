@@ -10,7 +10,7 @@ import { revalidatePath } from "next/cache";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createClient } from "@/lib/supabase/server";
 import { requireStaffAccountAccess } from "@/lib/auth/require-account";
-import { applyCogsVersion } from "@/lib/cogs/apply-cogs-version";
+import { addReceiptLayer } from "@/lib/cogs/layers";
 import { syncFbaInventory } from "@/lib/amazon/ingest/fba-inventory";
 import { todayIsoUtc } from "@/lib/utils/date";
 
@@ -1059,7 +1059,7 @@ export async function applyLandedCostToCogs(
   const mappingIds = input.lines.map((l) => l.mappingId);
   const { data: mappings } = await s.ctx.supabase
     .from("sku_mappings")
-    .select("id, amazon_sku, temu_sku_id, tiktok_seller_sku, sku_catalog(product_name)")
+    .select("id, amazon_sku, temu_sku_id, tiktok_seller_sku")
     .eq("account_id", s.ctx.accountId)
     .in("id", mappingIds);
   let applied = 0;
@@ -1068,16 +1068,23 @@ export async function applyLandedCostToCogs(
     if (!m) continue;
     const sku = m.amazon_sku || m.temu_sku_id || m.tiktok_seller_sku;
     if (!sku) continue;
-    const catalog = Array.isArray(m.sku_catalog) ? m.sku_catalog[0] : m.sku_catalog;
-    const productName = String((catalog as { product_name?: string | null } | null)?.product_name || sku);
     try {
-      await applyCogsVersion(s.ctx.supabase, s.ctx.accountId, {
+      const landed = Math.max(0, dec(line.landedUnitCost));
+      const { data: item } = await s.ctx.supabase
+        .from("purchase_order_items")
+        .select("received_units")
+        .eq("purchase_order_id", input.poId)
+        .eq("sku_mapping_id", line.mappingId)
+        .maybeSingle();
+      await addReceiptLayer(s.ctx.supabase, s.ctx.accountId, {
+        poId: input.poId,
         sku,
-        productName,
-        unitCost: Math.max(0, dec(line.landedUnitCost)),
-        includesVat: false,
-        effectiveFrom,
+        mappingId: line.mappingId,
+        qty: Number(item?.received_units || 0),
+        unitCost: landed,
+        receivedOn: effectiveFrom,
       });
+      void productName;
       applied += 1;
     } catch (err) {
       return fail(err);

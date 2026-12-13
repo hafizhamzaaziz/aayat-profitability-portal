@@ -321,6 +321,12 @@ export async function syncAmazonListings(input: {
       }
       if (err instanceof SpApiError && err.status === 429) {
         complete = false;
+        marketplaces[marketplaces.length - 1] = {
+          marketplaceId,
+          ok: false,
+          rows: 0,
+          error: "Amazon is rate-limiting report downloads. Wait a minute, then run listings sync again.",
+        };
         warnings.push("Amazon rate-limited report requests; remaining marketplaces refresh on the next run.");
         break;
       }

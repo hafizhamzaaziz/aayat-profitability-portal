@@ -9,6 +9,7 @@ import {
   isAmazonGeneratedReturnSku,
   looksLikeChannelMarketplaceSku,
 } from "@/lib/amazon/ignored-skus";
+import { syncCostLayers } from "@/lib/cogs/layers";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { fetchAllRows } from "@/lib/supabase/fetch-all";
 import { todayIsoUtc } from "@/lib/utils/date";
@@ -799,6 +800,25 @@ export async function loadInventoryWorkspace(
       demand,
     });
     rows.push(row);
+  }
+
+  const layerValues = await syncCostLayers(
+    db,
+    accountId,
+    skus.map((sku, index) => {
+      const row = rows[index];
+      return {
+        mappingId: sku.mappingId,
+        sku: sku.amazonSku || sku.temuSkuId || sku.tiktokSku || "",
+        physical: (row.fbaOnHand ?? 0) + row.fbaInTransit + (row.warehouseOnHand ?? 0),
+        unitCost: sku.unitCost,
+        receivedOn: sku.baselineDate || today,
+      };
+    })
+  );
+  for (const row of rows) {
+    const value = layerValues.get(row.mappingId);
+    if (value != null) row.stockValue = value;
   }
 
   return {
