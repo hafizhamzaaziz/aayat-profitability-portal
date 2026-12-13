@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { isAmazonGeneratedReturnSku } from "@/lib/amazon/ignored-skus";
 import { createClient } from "@/lib/supabase/client";
 import { fetchAllRows } from "@/lib/supabase/fetch-all";
@@ -758,10 +758,6 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
         <span className="ml-auto text-xs text-slate-500">{filtered.length} of {rows.length}</span>
       </div>
 
-      {historySku ? (
-        <HistoryPanel sku={rows.find((row) => row.sku === historySku) || null} vatRatePct={vatRatePct} onClose={() => setHistorySku(null)} />
-      ) : null}
-
       {loading ? (
         <p className="mt-4 text-sm text-slate-500">Loading listings…</p>
       ) : rows.length === 0 ? (
@@ -790,7 +786,8 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
             </thead>
             <tbody>
               {filtered.map((r) => (
-                <tr key={r.sku} className="border-t border-slate-100 align-top">
+                <Fragment key={r.sku}>
+                <tr className="border-t border-slate-100 align-top">
                   <td className="px-3 py-2 font-mono text-xs">{r.sku}</td>
                   <td className="px-3 py-2 font-mono text-xs">{r.asin ? <a href={`https://www.amazon.co.uk/dp/${r.asin}`} target="_blank" rel="noreferrer" className="text-plum-700 hover:underline">{r.asin}</a> : "—"}</td>
                   <td className="max-w-[360px] truncate px-3 py-2 text-slate-700" title={r.title}>{r.title || "—"}</td>
@@ -839,8 +836,8 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
                         </button>
                         <span className="block text-[10px] text-slate-400">{fmtMoney(incVat(r.cost, r.costIncludesVat, vatRatePct))} inc VAT</span>
                         {r.versions.filter((version, index, all) => all.findIndex((item) => item.effectiveFrom === version.effectiveFrom) === index).length > 1 || r.layers.some((layer) => layer.source === "purchase_order") ? (
-                          <button type="button" className="text-[10px] font-semibold text-plum-700 hover:underline" onClick={() => setHistorySku(r.sku)}>
-                            History
+                          <button type="button" className="text-[10px] font-semibold text-plum-700 hover:underline" onClick={() => setHistorySku((current) => current === r.sku ? null : r.sku)}>
+                            {historySku === r.sku ? "Hide" : "History"}
                           </button>
                         ) : (
                           <span className="block text-[10px] text-slate-400">No earlier price</span>
@@ -923,6 +920,14 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
                     <ChannelPicker platform="tiktok" mappingId={r.mappingId} links={links} amazonByMapping={amazonByMapping} disabled={!canEdit} onToggle={(link, mappingId) => void toggleLink(link, mappingId)} />
                   </td>
                 </tr>
+                {historySku === r.sku ? (
+                  <tr className="border-t border-slate-100 bg-slate-50">
+                    <td colSpan={13} className="px-3 py-2">
+                      <HistoryPanel sku={r} vatRatePct={vatRatePct} onClose={() => setHistorySku(null)} />
+                    </td>
+                  </tr>
+                ) : null}
+                </Fragment>
               ))}
             </tbody>
           </table>
@@ -933,15 +938,11 @@ export default function AmazonListingsPanel({ accountId, canEdit, vatRatePct }: 
 }
 
 function HistoryPanel({ sku, vatRatePct, onClose }: { sku: SkuView | null; vatRatePct: number; onClose: () => void }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    ref.current?.scrollIntoView({ block: "nearest" });
-  }, [sku?.sku]);
   if (!sku) return null;
   const versions = sku.versions.filter((version, index, all) => all.findIndex((item) => item.effectiveFrom === version.effectiveFrom && item.unitCost === version.unitCost) === index);
   const layerLabel = (source: string) => (source === "purchase_order" ? "PO receipt" : source === "adjustment" ? "Adjustment" : "Already in stock");
   return (
-    <div ref={ref} className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+    <div className="rounded-xl border border-slate-200 bg-white p-3">
       <div className="mb-2 flex items-center justify-between">
         <p className="text-sm font-semibold text-slate-800">Cost history for {sku.sku}</p>
         <button type="button" className="rounded-lg bg-white px-2 py-1 text-xs font-semibold text-slate-700" onClick={onClose}>Close</button>
