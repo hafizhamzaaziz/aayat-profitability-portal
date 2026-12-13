@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { isAmazonGeneratedReturnSku } from "@/lib/amazon/ignored-skus";
+import { isAmazonGeneratedReturnSku, looksLikeChannelMarketplaceSku } from "@/lib/amazon/ignored-skus";
 import { createClient } from "@/lib/supabase/client";
 import { fetchAllRows } from "@/lib/supabase/fetch-all";
 import { applyCogsVersion, renameMappingProduct, setMappingTemuGoodsId } from "@/lib/cogs/apply-cogs-version";
@@ -37,6 +37,13 @@ function exVat(amount: number, includesVat: boolean, vatRatePct: number) {
   return Math.round((amount / (1 + vatRatePct / 100)) * 100) / 100;
 }
 
+function realAmazonSku(sku: string | null | undefined) {
+  const raw = String(sku || "").trim();
+  if (!raw) return false;
+  if (isAmazonGeneratedReturnSku(raw) || looksLikeChannelMarketplaceSku(raw)) return false;
+  return true;
+}
+
 function catalogBits(value: MappingRow["sku_catalog"]) {
   const row = Array.isArray(value) ? value[0] : value;
   return {
@@ -62,7 +69,7 @@ export default function ChannelOnlyCosts({ accountId, canEdit, vatRatePct }: { a
     setError(null);
     try {
       const supabase = createClient();
-      const [mappingsRes, listingsRes, cogsRes, linksRes] = await Promise.all([
+      const [mappingsRes, cogsRes, linksRes] = await Promise.all([
         fetchAllRows<MappingRow>((from, to) =>
           supabase
             .from("sku_mappings")
@@ -70,9 +77,6 @@ export default function ChannelOnlyCosts({ accountId, canEdit, vatRatePct }: { a
             .eq("account_id", accountId)
             .order("id", { ascending: true })
             .range(from, to)
-        ),
-        fetchAllRows<{ seller_sku: string }>((from, to) =>
-          supabase.from("amazon_listings").select("seller_sku").eq("account_id", accountId).order("seller_sku", { ascending: true }).range(from, to)
         ),
         fetchAllRows<CogsRow>((from, to) =>
           supabase.from("cogs").select("sku, unit_cost, includes_vat, effective_from, sku_mapping_id").eq("account_id", accountId).order("sku", { ascending: true }).range(from, to)
@@ -82,25 +86,23 @@ export default function ChannelOnlyCosts({ accountId, canEdit, vatRatePct }: { a
         ),
       ]);
       if (mappingsRes.error) throw mappingsRes.error;
-      if (listingsRes.error) throw listingsRes.error;
       if (cogsRes.error) throw cogsRes.error;
       if (linksRes.error) throw linksRes.error;
 
-      const listed = new Set(
-        (listingsRes.data || [])
-          .filter((l) => !isAmazonGeneratedReturnSku(l.seller_sku))
-          .map((l) => l.seller_sku.trim().toUpperCase())
-      );
-      const listedMappings = new Set(
-        (mappingsRes.data || [])
-          .filter((m) => m.amazon_sku && !isAmazonGeneratedReturnSku(m.amazon_sku) && listed.has(m.amazon_sku.trim().toUpperCase()))
-          .map((m) => m.id)
-      );
-      const tickedOntoListing = new Set(
-        (linksRes.data || [])
-          .filter((l) => l.sku_mapping_id && listedMappings.has(l.sku_mapping_id))
-          .map((l) => `${l.platform}:${l.external_sku.trim().toUpperCase()}`)
-      );
+      const mappings = mappingsRes.data || [];
+      const mappingById = new Map(mappings.map((m) => [m.id, m]));
+      const linkedToAmazon = new Set<string>();
+      for (const m of mappings) {
+        if (!realAmazonSku(m.amazon_sku)) continue;
+        if (m.temu_sku_id) linkedToAmazon.add(`temu:${m.temu_sku_id.trim().toUpperCase()}`);
+        if (m.tiktok_seller_sku) linkedToAmazon.add(`tiktok:${m.tiktok_seller_sku.trim().toUpperCase()}`);
+      }
+      for (const link of linksRes.data || []) {
+        if (!link.sku_mapping_id) continue;
+        const host = mappingById.get(link.sku_mapping_id);
+        if (!host || !realAmazonSku(host.amazon_sku)) continue;
+        linkedToAmazon.add(`${link.platform}:${link.external_sku.trim().toUpperCase()}`);
+      }
       const costBySku = new Map((cogsRes.data || []).map((c) => [c.sku.trim().toUpperCase(), c]));
       const costByMapping = new Map((cogsRes.data || []).filter((c) => c.sku_mapping_id).map((c) => [c.sku_mapping_id as string, c]));
       const goodsByTemuSku = new Map(
@@ -116,9 +118,9 @@ export default function ChannelOnlyCosts({ accountId, canEdit, vatRatePct }: { a
         const amazon = m.amazon_sku?.trim() || "";
         if (isAmazonGeneratedReturnSku(amazon)) continue;
         if (!temu && !tiktok) continue;
-        if (amazon && listed.has(amazon.toUpperCase())) continue;
-        if (temu && tickedOntoListing.has(`temu:${temu.toUpperCase()}`)) continue;
-        if (tiktok && tickedOntoListing.has(`tiktok:${tiktok.toUpperCase()}`)) continue;
+        if (realAmazonSku(amazon)) continue;
+        if (temu && linkedToAmazon.has(`temu:${temu.toUpperCase()}`)) continue;
+        if (tiktok && linkedToAmazon.has(`tiktok:${tiktok.toUpperCase()}`)) continue;
         const costSku = amazon || temu || tiktok;
         const cost = costByMapping.get(m.id) || costBySku.get(costSku.toUpperCase()) || costBySku.get(temu.toUpperCase()) || costBySku.get(tiktok.toUpperCase()) || null;
         const catalog = catalogBits(m.sku_catalog);
@@ -231,7 +233,7 @@ export default function ChannelOnlyCosts({ accountId, canEdit, vatRatePct }: { a
     <section className="rounded-2xl border border-slate-200 bg-white p-4">
       <h3 className="text-base font-semibold text-slate-900">Temu and TikTok only</h3>
       <p className="mt-1 text-sm text-slate-600">
-        These products are not on an Amazon listing, so the number you see is the Temu or TikTok SKU ID. Type the real product name and save it. Inventory uses that name. Add a Temu goods ID when it is missing; ads use that ID to match spend to the SKU. A SKU already ticked onto an Amazon row uses the Amazon listing title instead.
+        Only products that are not linked to an Amazon SKU. A Temu or TikTok SKU already ticked onto an Amazon product stays on that Amazon row, so it is not repeated here. Type the real product name and save it. Add a Temu goods ID when it is missing; ads use that ID to match spend to the SKU.
       </p>
       {error ? <p className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p> : null}
       <div className="mt-3 flex flex-wrap items-center gap-2">
