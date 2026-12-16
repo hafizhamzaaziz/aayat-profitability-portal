@@ -88,7 +88,7 @@ type MappingRow = {
   sku_catalog: { product_name?: string | null } | { product_name?: string | null }[] | null;
 };
 
-type CogsRow = { sku: string; unit_cost: number; sku_mapping_id: string | null; updated_at: string | null };
+type CogsRow = { sku: string; unit_cost: number; includes_vat: boolean | null; sku_mapping_id: string | null; updated_at: string | null };
 type ListingRow = { seller_sku: string; asin: string | null; fulfillment_channel: string | null; price: number | null; status: string | null };
 type LinkRow = { platform: string; external_sku: string; sku_mapping_id: string; temu_goods_id: string | null };
 type InputRow = {
@@ -148,7 +148,7 @@ export async function loadPricingWorkspace(db: SupabaseClient, accountId: string
     fetchAllRows<CogsRow>((from, to) =>
       db
         .from("cogs")
-        .select("sku, unit_cost, sku_mapping_id, updated_at")
+        .select("sku, unit_cost, includes_vat, sku_mapping_id, updated_at")
         .eq("account_id", accountId)
         .order("sku", { ascending: true })
         .range(from, to)
@@ -192,8 +192,10 @@ export async function loadPricingWorkspace(db: SupabaseClient, accountId: string
   const costByMapping = new Map<string, number>();
   const costBySku = new Map<string, { cost: number; updated: string }>();
   for (const c of cogsRes.data) {
-    const cost = Number(c.unit_cost);
-    if (!Number.isFinite(cost)) continue;
+    const gross = Number(c.unit_cost);
+    if (!Number.isFinite(gross)) continue;
+    // Pricing works ex VAT. A COGS figure stored including VAT must not have another 20% added on top.
+    const cost = c.includes_vat ? Math.round((gross / 1.2) * 10000) / 10000 : gross;
     if (c.sku_mapping_id) costByMapping.set(c.sku_mapping_id, cost);
     const key = String(c.sku || "").trim().toUpperCase();
     const prev = costBySku.get(key);

@@ -490,7 +490,7 @@ function amazonColumns(): Array<{ key: AmazonSort; label: string }> {
   cols.push(
     { key: "dsf", label: "DSF" },
     { key: "dsfVat", label: "DSF VAT" },
-    { key: "landing", label: "Landing" },
+    { key: "landing", label: "Landing ex VAT" },
     { key: "buyVat", label: "Buy VAT" },
     { key: "ppcPct", label: "PPC %" },
     { key: "ppc", label: "PPC" },
@@ -597,7 +597,7 @@ function TemuTable({
     { key: "est", label: "Est rev" },
     { key: "exVat", label: "Ex VAT" },
     { key: "sellVat", label: "Sell VAT" },
-    { key: "landing", label: "Landing" },
+    { key: "landing", label: "Landing ex VAT" },
     { key: "buyVat", label: "Buy VAT" },
     { key: "ship", label: "Ship cost" },
     { key: "shipVat", label: "Ship VAT" },
