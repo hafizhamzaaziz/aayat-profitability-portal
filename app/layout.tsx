@@ -21,9 +21,9 @@ export const metadata: Metadata = {
   },
   description: "Sales, stock, and the day’s work",
   icons: {
-    icon: "/favicon-aayat.png",
-    apple: "/favicon-aayat.png",
-    shortcut: "/favicon-aayat.png",
+    icon: "/aayat-mark.png",
+    apple: "/aayat-mark.png",
+    shortcut: "/favicon.ico",
   },
 };
 
